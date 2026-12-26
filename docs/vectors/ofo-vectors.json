@@ -1,0 +1,182 @@
+{
+  "derive_key": [
+    {
+      "context": "ofo:v1:manifest",
+      "input": "6d616e69666573742d6279746573",
+      "output": "1b4c688e123e08c17106fbdc8cd4c8425a0ed77603f3bde20f4d2a128e3c68db"
+    },
+    {
+      "context": "ofo:v1:audit",
+      "input": "707265762d616e642d656e7472792d6279746573",
+      "output": "fbccb7c116bfeac217e3ad2f0ce0c51dca5bdb6158aee6888100d39433995f27"
+    }
+  ],
+  "generator": "snow 0.10.3, blake3 1.8.9",
+  "ik_msg1_counter": 1798156800000,
+  "node_id": [
+    {
+      "display": "puqoynoq6e4bgsdp3hblzwoioicxsyfxputkg5b4ujwbtclexbsa",
+      "node_id": "7d20ec35d0f13813486fd9c2bcd9c872057960b77d26a3743ca26c198964b864",
+      "static_public": "7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13"
+    },
+    {
+      "display": "df57lqxoy2lgvjap5oq6move6xpcilovjjt6wwurjycow7kvpaca",
+      "node_id": "197bf5c2eec6966aa40feba1e63aa4f5de242dd54a67eb5a914e04eb7d557804",
+      "static_public": "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20"
+    }
+  ],
+  "noise": {
+    "IK": {
+      "handshake_hash": "5b6d4c3f913a6ad10fa8907698bd3e17cca57ae79f6a1e679208a38ad311e44c",
+      "handshake_messages": [
+        {
+          "message": "7b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b148fa4a9c2589e27939737e4c3f7d6470ffbbd6934ac329913ebef46346b8852eecd4f819e1b150659f900a8b1b855eabc7e68310eef43785250f31844a05b10cb661426b6809bf508",
+          "payload": "000001a2aa7f5000"
+        },
+        {
+          "message": "ff2ee45601ec1b67310c7790404585ae697331eee1c1f8cf2419731c1fff3e6b661b86254798bea60d257bd996f1fda4",
+          "payload": ""
+        }
+      ],
+      "initiator_ephemeral_private": "3333333333333333333333333333333333333333333333333333333333333333",
+      "initiator_static_private": "1111111111111111111111111111111111111111111111111111111111111111",
+      "initiator_static_public": "7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13",
+      "preamble_and_prologue": "4f464f0101",
+      "protocol_name": "Noise_IK_25519_ChaChaPoly_BLAKE3",
+      "psk": null,
+      "responder_ephemeral_private": "4444444444444444444444444444444444444444444444444444444444444444",
+      "responder_static_private": "2222222222222222222222222222222222222222222222222222222222222222",
+      "responder_static_public": "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20",
+      "transport_messages": [
+        {
+          "message": "d1a489cfd302ff6dedccbff17b6fadab3ea3eaecc4",
+          "payload": "6932722d30"
+        },
+        {
+          "message": "dd43494e79530d1e432ba0d3dfd8cc1b4df44aa2ac",
+          "payload": "7232692d30"
+        },
+        {
+          "message": "c0f4d080e7a02e01716914b223896dfab5d735b2af",
+          "payload": "6932722d31"
+        },
+        {
+          "message": "b7d2ac75274ef9aec15466c4dbbd41c216f36a4699",
+          "payload": "7232692d31"
+        }
+      ]
+    },
+    "XX": {
+      "handshake_hash": "edf588561a5b741fb722f87f5fab6f5c9a3c41bf27c0730d1b54423196e6c85e",
+      "handshake_messages": [
+        {
+          "message": "7b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b14",
+          "payload": ""
+        },
+        {
+          "message": "ff2ee45601ec1b67310c7790404585ae697331eee1c1f8cf2419731c1fff3e6ba639749a8ad11d464d3996768270c19003c10d5f14fe0a6a247b97e973f5dc2067a1e2631f948fec7157e29e0af917d76f7cc0db9ebbe3497f632e9dc1f39b33",
+          "payload": ""
+        },
+        {
+          "message": "c58f279d0f6a817cf47ea0839329b80244c048b6b2cd1eb4787062c5e3a3d373c7217169fcb40fe64a01407efe2d86363f6ef5c962d9ce93ce6aa20339a4a1c8",
+          "payload": ""
+        }
+      ],
+      "initiator_ephemeral_private": "3333333333333333333333333333333333333333333333333333333333333333",
+      "initiator_static_private": "1111111111111111111111111111111111111111111111111111111111111111",
+      "initiator_static_public": "7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13",
+      "preamble_and_prologue": "4f464f0102",
+      "protocol_name": "Noise_XX_25519_ChaChaPoly_BLAKE3",
+      "psk": null,
+      "responder_ephemeral_private": "4444444444444444444444444444444444444444444444444444444444444444",
+      "responder_static_private": "2222222222222222222222222222222222222222222222222222222222222222",
+      "responder_static_public": "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20",
+      "transport_messages": [
+        {
+          "message": "a00eee383f84addec6e87e41fd35cc817870be5dca",
+          "payload": "6932722d30"
+        },
+        {
+          "message": "6cd202bf1a1b6b40836810588571abbb58b2ff7872",
+          "payload": "7232692d30"
+        },
+        {
+          "message": "1de7f07fe771a8b6f23dc541e234ae1313f626b08e",
+          "payload": "6932722d31"
+        },
+        {
+          "message": "8c84c4ef51aa0eb04b651fed741856300d547d07db",
+          "payload": "7232692d31"
+        }
+      ]
+    },
+    "XXpsk3": {
+      "handshake_hash": "5679b16f6d3deb58c34d35054e9558ce4db6a98fe59e32d9d9095483cf7e7b73",
+      "handshake_messages": [
+        {
+          "message": "7b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b141f59a52b4d98f7b3768ac13f4f0e2dd9",
+          "payload": ""
+        },
+        {
+          "message": "ff2ee45601ec1b67310c7790404585ae697331eee1c1f8cf2419731c1fff3e6bf1e9b925f41b590a84d5fdef669976856404f2c4fbcd11bb25a2173eea0d475cb54c9cb32b97673d59ccfaa384bc250d9820434c9603daf39ea603502888ad35",
+          "payload": ""
+        },
+        {
+          "message": "22cc24430aec8b2299506b463f55a5fe0c3d3f7b3900df51973128055d61f4d192e64bd9a3d8e1afa962fc2eaad67e64a9eac121a452674318b052c315011cab",
+          "payload": ""
+        }
+      ],
+      "initiator_ephemeral_private": "3333333333333333333333333333333333333333333333333333333333333333",
+      "initiator_static_private": "1111111111111111111111111111111111111111111111111111111111111111",
+      "initiator_static_public": "7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13",
+      "preamble_and_prologue": "4f464f0103",
+      "protocol_name": "Noise_XXpsk3_25519_ChaChaPoly_BLAKE3",
+      "psk": "7777777777777777777777777777777777777777777777777777777777777777",
+      "responder_ephemeral_private": "4444444444444444444444444444444444444444444444444444444444444444",
+      "responder_static_private": "2222222222222222222222222222222222222222222222222222222222222222",
+      "responder_static_public": "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20",
+      "transport_messages": [
+        {
+          "message": "916aa17dc86bb23afe9e7d44f1fa9812a23ac16dac",
+          "payload": "6932722d30"
+        },
+        {
+          "message": "4d1211136f08c6bf4692c09b290bc14b7d0a257b5a",
+          "payload": "7232692d30"
+        },
+        {
+          "message": "5647b8baac96b661298a3d8a0e1b468b0c186c7992",
+          "payload": "6932722d31"
+        },
+        {
+          "message": "fd855458f468ffc4c27c9850490fd29d329db6b656",
+          "payload": "7232692d31"
+        }
+      ]
+    }
+  },
+  "sas": [
+    {
+      "code": "110515",
+      "commit": "f6e564c96fb4fbd51a4d3c386f29bf70a08f220258e83d5ec81de486e665f095",
+      "handshake_hash": "edf588561a5b741fb722f87f5fab6f5c9a3c41bf27c0730d1b54423196e6c85e",
+      "r_c": "5555555555555555555555555555555555555555555555555555555555555555",
+      "r_t": "6666666666666666666666666666666666666666666666666666666666666666",
+      "s_c": "7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13",
+      "s_t": "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20",
+      "sas_raw": "970e51bfcd10f1332faf9fcae87d1a71e321a0467a0f56a1c3dded4af4e23793"
+    },
+    {
+      "code": "038291",
+      "commit": "f6e564c96fb4fbd51a4d3c386f29bf70a08f220258e83d5ec81de486e665f095",
+      "handshake_hash": "edf588561a5b741fb722f87f5fab6f5c9a3c41bf27c0730d1b54423196e6c85e",
+      "r_c": "5555555555555555555555555555555555555555555555555555555555555555",
+      "r_t": "0000000a66666666666666666666666666666666666666666666666666666666",
+      "s_c": "7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13",
+      "s_t": "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20",
+      "sas_raw": "a9ba8319634740d3d0f6658f0c57e40a8c243da49057baf567fe687efc73ff9f"
+    }
+  ],
+  "version": 1,
+  "warning": "Fixed public keys. Never use outside tests."
+}

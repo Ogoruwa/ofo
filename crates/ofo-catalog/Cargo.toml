@@ -1,0 +1,10 @@
+[package]
+name = "ofo-catalog"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bitflags.workspace = true
+ofo-proto = { path = "../ofo-proto" }
+thiserror.workspace = true

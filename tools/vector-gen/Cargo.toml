@@ -1,0 +1,12 @@
+[package]
+name = "ofo-vectors"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+blake3.workspace = true
+data-encoding.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+snow.workspace = true

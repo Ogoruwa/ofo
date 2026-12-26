@@ -1,0 +1,211 @@
+// Ofo wire protocol (Phase 0 draft). See docs/wire-protocol.md for framing and rules.
+syntax = "proto3";
+package ofo.v1;
+
+// One Frame per Noise transport message.
+message Frame {
+  // Target -> Controller only. Any Target frame may carry a new token (16 bytes).
+  optional bytes freshness_token = 1;
+  oneof body {
+    Hello hello = 10;
+    CapabilityListRequest capability_list_request = 11;
+    CapabilityList capability_list = 12;
+    Command command = 13;
+    Plan plan = 14;
+    ConfirmationRequest confirmation_request = 15;
+    ConfirmationReply confirmation_reply = 16;
+    Progress progress = 17;
+    Result result = 18;
+    Error error = 19;
+    Cancel cancel = 20;
+    Event event = 21;
+    TokenRefresh token_refresh = 22;  // reply is a Frame carrying freshness_token
+    Ping ping = 23;
+    Pong pong = 24;
+    SasCommit sas_commit = 30;
+    SasRevealTarget sas_reveal_target = 31;
+    SasRevealController sas_reveal_controller = 32;
+    PairingConfirm pairing_confirm = 33;
+  }
+}
+
+message Hello {
+  uint32 protocol_version = 1;
+  bytes manifest_hash = 2;  // Target only, 32 bytes
+  bool controller = 3;
+  bool target = 4;
+}
+
+message CapabilityListRequest {}
+
+// manifest_hash covers the exact serialized bytes of this message as sent.
+message CapabilityList { repeated Capability capabilities = 1; }
+
+message Capability {
+  string id = 1;
+  uint32 tier = 2;
+  uint32 timeout_ms = 3;
+  bool interruptible = 4;
+  repeated ArgSpec args = 5;
+  repeated string utterance_templates = 6;
+}
+
+enum ArgType {
+  ARG_TYPE_UNSPECIFIED = 0;
+  ARG_TYPE_STRING = 1;
+  ARG_TYPE_INT = 2;
+  ARG_TYPE_BOOL = 3;
+  ARG_TYPE_BYTES = 4;   // e.g. file_ref
+  ARG_TYPE_CHOICE = 5;  // check_id, service_id, app_id, package_id, folder_id
+}
+
+message ArgSpec {
+  string name = 1;
+  ArgType type = 2;
+  bool required = 3;
+  optional sint64 min = 4;
+  optional sint64 max = 5;
+  optional uint32 max_length = 6;
+  repeated Choice choices = 7;
+}
+
+message Choice { string id = 1; string label = 2; }
+
+// Duplicate names are rejected.
+message Arg {
+  string name = 1;
+  oneof value {
+    string string_value = 2;
+    sint64 int_value = 3;
+    bool bool_value = 4;
+    bytes bytes_value = 5;
+  }
+}
+
+enum AuthMethod {
+  AUTH_METHOD_UNSPECIFIED = 0;
+  AUTH_METHOD_VOICE = 1;
+  AUTH_METHOD_PASSWORD = 2;
+  AUTH_METHOD_DEVICE_UNLOCK = 3;
+}
+
+enum Origin {
+  ORIGIN_UNSPECIFIED = 0;
+  ORIGIN_TEXT = 1;
+  ORIGIN_VOICE = 2;
+  ORIGIN_QUICK_ACTION = 3;
+  ORIGIN_AUTOMATION = 4;
+}
+
+// Fields every Command and Plan carries. source_node is never on the wire.
+message RequestMeta {
+  bytes id = 1;                  // 16 random bytes (command_id or plan_id)
+  uint32 protocol_version = 2;
+  bytes target_node = 3;         // 32 bytes; must equal the receiver's node_id
+  bytes freshness_token = 4;     // ignored for control.kill
+  string user_id = 5;            // advisory
+  AuthMethod auth_method = 6;    // advisory
+  Origin origin = 7;
+  uint64 issued_at_unix_ms = 8;  // advisory, never used for authorization
+  bool dry_run = 9;
+}
+
+message Command {
+  RequestMeta meta = 1;
+  optional bytes batch_id = 2;
+  string capability = 3;
+  repeated Arg args = 4;
+}
+
+message Step { string capability = 1; repeated Arg args = 2; }
+
+message Plan { RequestMeta meta = 1; repeated Step steps = 2; }
+
+enum ChallengeKind {
+  CHALLENGE_KIND_UNSPECIFIED = 0;
+  CHALLENGE_KIND_CONFIRM = 1;       // Tier 2
+  CHALLENGE_KIND_OTP_STANDARD = 2;  // Tier 3
+  CHALLENGE_KIND_OTP_ELEVATED = 3;  // Tier 4
+}
+
+message ConfirmationRequest {
+  bytes challenge_id = 1;  // 16 random bytes, single use
+  bytes request_id = 2;
+  ChallengeKind kind = 3;
+  repeated Step steps = 4;  // everything being approved
+  uint32 ttl_ms = 5;        // display only; the Target enforces expiry
+}
+
+// Carries no freshness token.
+message ConfirmationReply {
+  bytes challenge_id = 1;
+  bool approved = 2;
+  optional string otp = 3;  // never logged
+}
+
+enum ProgressState {
+  PROGRESS_STATE_UNSPECIFIED = 0;
+  PROGRESS_STATE_ACCEPTED = 1;
+  PROGRESS_STATE_RUNNING = 2;
+  PROGRESS_STATE_STILL_RUNNING = 3;  // past timeout, not interruptible
+}
+
+message Progress { bytes request_id = 1; ProgressState state = 2; uint32 step_index = 3; }
+
+enum Status {
+  STATUS_UNSPECIFIED = 0;
+  STATUS_OK = 1;
+  STATUS_FAILED = 2;
+  STATUS_DENIED = 3;
+  STATUS_CANCELLED = 4;
+  STATUS_TIMED_OUT = 5;
+  STATUS_KILLED = 6;
+  STATUS_KILL_PENDING_NON_INTERRUPTIBLE = 7;
+}
+
+message FileEntry {
+  bytes file_ref = 1;  // exactly 16 random bytes
+  string name = 2;
+  uint64 size = 3;
+  sint64 modified_unix_ms = 4;
+}
+
+message Result {
+  bytes request_id = 1;
+  Status status = 2;
+  repeated Arg values = 3;                 // scalar outputs, e.g. percent
+  repeated FileEntry files = 4;            // files.search
+  repeated Choice items = 5;               // app.list
+  repeated bytes pending_request_ids = 6;  // kill pending
+}
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_UNSUPPORTED_VERSION = 1;
+  ERROR_CODE_UNKNOWN_CAPABILITY = 2;
+  ERROR_CODE_INVALID_ARGS = 3;
+  ERROR_CODE_DENIED = 4;
+  ERROR_CODE_STALE_TOKEN = 5;  // no automatic retry
+  ERROR_CODE_BUSY = 6;
+  ERROR_CODE_CHALLENGE_EXPIRED = 7;
+  ERROR_CODE_BAD_OTP = 8;
+  ERROR_CODE_LOCKED_OUT = 9;
+  ERROR_CODE_KILLED = 10;      // remote control is blocked
+}
+
+message Error { bytes request_id = 1; ErrorCode code = 2; string message = 3; }
+
+// Matched on the session's controller node_id plus the id.
+message Cancel {
+  oneof what { bytes request_id = 1; bytes batch_id = 2; }
+}
+
+message Event { string name = 1; repeated Arg values = 2; }
+message TokenRefresh {}
+message Ping {}
+message Pong {}
+
+message SasCommit { bytes commit = 1; }                    // 32 bytes
+message SasRevealTarget { bytes nonce = 1; }               // r_T, 32 bytes
+message SasRevealController { bytes nonce = 1; }           // r_C, 32 bytes
+message PairingConfirm { bool accepted = 1; }              // both send; save trust only if both true
