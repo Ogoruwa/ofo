@@ -1,0 +1,15 @@
+[package]
+name = "ofod"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+clap.workspace = true
+libofo_node = { path = "../libofo_node" }
+ofo-catalog = { path = "../ofo-catalog" }
+ofo-proto = { path = "../ofo-proto" }
+ofo-target = { path = "../ofo-target" }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "net", "sync"] }

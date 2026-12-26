@@ -1,0 +1,21 @@
+[package]
+name = "ofo-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ofo"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+libofo_node = { path = "../libofo_node" }
+ofo-catalog = { path = "../ofo-catalog" }
+ofo-controller = { path = "../ofo-controller" }
+ofo-proto = { path = "../ofo-proto" }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util"] }

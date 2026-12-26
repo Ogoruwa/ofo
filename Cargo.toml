@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ofo-proto",
+    "crates/ofo-catalog",
+    "crates/ofo-controller",
+    "crates/ofo-target",
+    "crates/ofo-voice",
+    "crates/libofo_node",
+    "crates/ofod",
+    "crates/ofo-cli",
+    "crates/ofo-elevate",
+    "tools/vector-gen",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+bitflags = "2"
+blake3 = "=1.8.9"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+data-encoding = "=2.11.1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+getrandom = "0.2"
+hex = "=0.4.3"
+prost = "0.13"
+prost-build = "0.13"
+prost-types = "0.13"
+protox = "0.7"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rustix = { version = "1", features = ["time", "process", "fs"] }
+serde_json = "=1.0.157"
+snow = { version = "=0.10.3", default-features = false, features = [
+    "std",
+    "default-resolver",
+    "use-curve25519",
+    "use-getrandom",
+    "use-chacha20poly1305",
+    "use-blake2",
+    "use-blake3",
+] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", default-features = false }
+tokio-util = { version = "0.7", default-features = false, features = ["codec"] }
+zeroize = { version = "1", features = ["derive"] }

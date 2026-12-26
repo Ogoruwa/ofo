@@ -1,0 +1,11 @@
+[package]
+name = "ofo-controller"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ofo-proto = { path = "../ofo-proto" }
+ofo-catalog = { path = "../ofo-catalog" }
+thiserror.workspace = true
+getrandom.workspace = true

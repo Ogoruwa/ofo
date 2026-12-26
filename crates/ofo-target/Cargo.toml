@@ -1,0 +1,18 @@
+[package]
+name = "ofo-target"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ofo-proto = { path = "../ofo-proto" }
+ofo-catalog = { path = "../ofo-catalog" }
+bitflags.workspace = true
+blake3.workspace = true
+getrandom.workspace = true
+rustix.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["process", "sync", "time", "rt", "macros"] }
+
+[dev-dependencies]
+tempfile.workspace = true
