@@ -2,8 +2,8 @@ use bytes::{BufMut, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use ofo_proto::{
     AuditEntry, HandshakePattern, IkReplayGuard, NoiseFrameCodec, PlainFrameCodec, Preamble,
-    ProtoError, derive_node_id, pb, validate_file_ref, validate_unique_arg_names,
-    verify_audit_chain, wire_length_codec,
+    ProtoError, derive_node_id, derive_sas_code, derive_sas_commit, pb, validate_file_ref,
+    validate_unique_arg_names, verify_audit_chain, verify_sas_commit, wire_length_codec,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::codec::{Decoder, Encoder, Framed};
@@ -332,4 +332,37 @@ fn node_id_vector_matches() {
         display,
         "puqoynoq6e4bgsdp3hblzwoioicxsyfxputkg5b4ujwbtclexbsa"
     );
+}
+
+#[test]
+fn sas_commit_and_zero_padded_code_match_runtime_vectors() {
+    let parse32 = |s: &str| -> [u8; 32] { hex::decode(s).unwrap().try_into().unwrap() };
+    let hh = parse32("edf588561a5b741fb722f87f5fab6f5c9a3c41bf27c0730d1b54423196e6c85e");
+    let s_c = parse32("7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13");
+    let s_t = parse32("0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20");
+    let r_c = parse32("5555555555555555555555555555555555555555555555555555555555555555");
+    let r_t_normal = parse32("6666666666666666666666666666666666666666666666666666666666666666");
+    let r_t_padded = parse32("0000000a66666666666666666666666666666666666666666666666666666666");
+    let expected_commit =
+        parse32("f6e564c96fb4fbd51a4d3c386f29bf70a08f220258e83d5ec81de486e665f095");
+
+    let commit = derive_sas_commit(&s_c, &s_t, &r_c);
+    assert_eq!(commit, expected_commit);
+    assert!(verify_sas_commit(&expected_commit, &s_c, &s_t, &r_c));
+    assert!(!verify_sas_commit(
+        &expected_commit,
+        &s_c,
+        &s_t,
+        &[0x99; 32]
+    ));
+
+    let (raw_norm, code_norm) = derive_sas_code(&hh, &s_c, &s_t, &r_c, &r_t_normal);
+    assert_eq!(
+        hex::encode(raw_norm),
+        "970e51bfcd10f1332faf9fcae87d1a71e321a0467a0f56a1c3dded4af4e23793"
+    );
+    assert_eq!(code_norm, "110515");
+
+    let (_, code_pad) = derive_sas_code(&hh, &s_c, &s_t, &r_c, &r_t_padded);
+    assert_eq!(code_pad, "038291");
 }

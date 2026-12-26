@@ -28,6 +28,8 @@ data-encoding = "=2.11.1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.2"
 hex = "=0.4.3"
+if-addrs = "0.13"
+mdns-sd = "0.13"
 prost = "0.13"
 prost-build = "0.13"
 prost-types = "0.13"

@@ -30,6 +30,10 @@ const NOISE_TAG_LEN: usize = 16;
 
 /// Domain-separation context for node identity derivation.
 pub const NODE_ID_CONTEXT: &str = "ofo:v1:node_id";
+/// Domain-separation context for pairing SAS commitment (`s_C || s_T || r_C`).
+pub const SAS_COMMIT_CONTEXT: &str = "ofo:v1:sas-commit";
+/// Domain-separation context for pairing 6-digit SAS derivation (`h || s_C || s_T || r_C || r_T`).
+pub const SAS_CONTEXT: &str = "ofo:v1:sas";
 /// Domain-separation context for capability manifest hashing.
 pub const MANIFEST_HASH_CONTEXT: &str = "ofo:v1:manifest";
 /// Domain-separation context for audit chain hashing.
@@ -464,4 +468,51 @@ pub fn derive_node_id(static_public: &[u8; 32]) -> ([u8; 32], String) {
 /// Derives the 32-byte `ofo:v1:manifest` BLAKE3 digest over serialized `CapabilityList` bytes.
 pub fn derive_manifest_hash(serialized_capability_list: &[u8]) -> [u8; 32] {
     blake3::derive_key(MANIFEST_HASH_CONTEXT, serialized_capability_list)
+}
+
+/// Computes `commit_C = blake3::derive_key("ofo:v1:sas-commit", s_C || s_T || r_C)`.
+pub fn derive_sas_commit(
+    controller_static_pub: &[u8; 32],
+    target_static_pub: &[u8; 32],
+    r_c: &[u8; 32],
+) -> [u8; 32] {
+    let mut hasher = Hasher::new_derive_key(SAS_COMMIT_CONTEXT);
+    hasher.update(controller_static_pub);
+    hasher.update(target_static_pub);
+    hasher.update(r_c);
+    *hasher.finalize().as_bytes()
+}
+
+/// Verifies `commit_C` in constant time against `(s_C, s_T, r_C)`.
+pub fn verify_sas_commit(
+    received_commit: &[u8; 32],
+    controller_static_pub: &[u8; 32],
+    target_static_pub: &[u8; 32],
+    r_c: &[u8; 32],
+) -> bool {
+    let expected = derive_sas_commit(controller_static_pub, target_static_pub, r_c);
+    blake3::Hash::from_bytes(expected) == blake3::Hash::from_bytes(*received_commit)
+}
+
+/// Computes `(sas_raw, zero_padded_6_digit_code)` via
+/// `blake3::derive_key("ofo:v1:sas", h || s_C || s_T || r_C || r_T)`.
+pub fn derive_sas_code(
+    handshake_hash: &[u8; 32],
+    controller_static_pub: &[u8; 32],
+    target_static_pub: &[u8; 32],
+    r_c: &[u8; 32],
+    r_t: &[u8; 32],
+) -> ([u8; 32], String) {
+    let mut hasher = Hasher::new_derive_key(SAS_CONTEXT);
+    hasher.update(handshake_hash);
+    hasher.update(controller_static_pub);
+    hasher.update(target_static_pub);
+    hasher.update(r_c);
+    hasher.update(r_t);
+    let raw = *hasher.finalize().as_bytes();
+    let head: [u8; 8] = raw[..8]
+        .try_into()
+        .expect("32-byte digest has 8-byte prefix");
+    let code = u64::from_be_bytes(head) % 1_000_000;
+    (raw, format!("{code:06}"))
 }

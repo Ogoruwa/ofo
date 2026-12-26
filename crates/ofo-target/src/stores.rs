@@ -307,10 +307,17 @@ impl ConfirmationStore {
 
 const MAX_TOKENS_PER_CONTROLLER: usize = 8;
 
-/// Store for per-Controller 16-byte `freshness_token`s (30 s sleep-counting TTL).
+#[derive(Debug, Clone, Copy)]
+struct IssuedToken {
+    token: [u8; 16],
+    issued_at_ms: u64,
+    session_id: Option<u64>,
+}
+
+/// Store for per-Controller, session-bound 16-byte `freshness_token`s (30 s sleep-counting TTL).
 #[derive(Debug, Default)]
 pub struct FreshnessTokenStore {
-    tokens: HashMap<NodeId, VecDeque<([u8; 16], u64)>>,
+    tokens: HashMap<NodeId, VecDeque<IssuedToken>>,
 }
 
 impl FreshnessTokenStore {
@@ -323,25 +330,60 @@ impl FreshnessTokenStore {
         controller_node_id: NodeId,
         now_ms: u64,
     ) -> Result<[u8; 16], getrandom::Error> {
+        self.issue_for_session(controller_node_id, None, now_ms)
+    }
+
+    pub fn issue_for_session(
+        &mut self,
+        controller_node_id: NodeId,
+        session_id: Option<u64>,
+        now_ms: u64,
+    ) -> Result<[u8; 16], getrandom::Error> {
         let token = random_16()?;
         let queue = self.tokens.entry(controller_node_id).or_default();
-        queue.retain(|(_, issued_at)| now_ms.saturating_sub(*issued_at) <= FRESHNESS_TOKEN_TTL_MS);
+        queue.retain(|entry| now_ms.saturating_sub(entry.issued_at_ms) <= FRESHNESS_TOKEN_TTL_MS);
         while queue.len() >= MAX_TOKENS_PER_CONTROLLER {
             queue.pop_front();
         }
-        queue.push_back((token, now_ms));
+        queue.push_back(IssuedToken {
+            token,
+            issued_at_ms: now_ms,
+            session_id,
+        });
         Ok(token)
     }
 
     pub fn validate(&mut self, controller_node_id: &NodeId, token: &[u8], now_ms: u64) -> bool {
+        self.validate_for_session(controller_node_id, None, token, now_ms)
+    }
+
+    pub fn validate_for_session(
+        &mut self,
+        controller_node_id: &NodeId,
+        session_id: Option<u64>,
+        token: &[u8],
+        now_ms: u64,
+    ) -> bool {
         let Ok(token_arr) = <[u8; 16]>::try_from(token) else {
             return false;
         };
         let Some(queue) = self.tokens.get_mut(controller_node_id) else {
             return false;
         };
-        queue.retain(|(_, issued_at)| now_ms.saturating_sub(*issued_at) <= FRESHNESS_TOKEN_TTL_MS);
-        queue.iter().any(|(t, _)| *t == token_arr)
+        queue.retain(|entry| now_ms.saturating_sub(entry.issued_at_ms) <= FRESHNESS_TOKEN_TTL_MS);
+        queue
+            .iter()
+            .any(|entry| entry.token == token_arr && entry.session_id == session_id)
+    }
+
+    /// Discards all `freshness_token`s bound to `(controller_node_id, session_id)` on session close.
+    pub fn discard_session(&mut self, controller_node_id: &NodeId, session_id: u64) {
+        if let Some(queue) = self.tokens.get_mut(controller_node_id) {
+            queue.retain(|entry| entry.session_id != Some(session_id));
+            if queue.is_empty() {
+                self.tokens.remove(controller_node_id);
+            }
+        }
     }
 }
 

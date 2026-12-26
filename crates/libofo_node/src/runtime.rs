@@ -13,7 +13,7 @@ use rustix::fs::{FlockOperation, flock};
 use rustix::process::geteuid;
 
 use crate::clock::boottime_now_ms;
-use crate::db::{AuditDb, ControllerDb, TargetDb};
+use crate::db::{AuditDb, ControllerDb, GrantPolicy, TargetDb, Visibility};
 use crate::error::NodeError;
 use crate::identity::{Keystore, NodeIdentity, ensure_secure_dir};
 
@@ -296,9 +296,14 @@ pub struct CommandContext {
     pub peer_uid: Option<u32>,
     pub peer_pid: Option<i32>,
     pub mode: NodeMode,
+    /// Cryptographically derived `source_node` (`ofo:v1:node_id` over `remote_static_pubkey`)
+    /// when serving a remote Noise transport session; `None` on local same-UID `control.sock`.
+    pub authenticated_source_node: Option<[u8; 32]>,
+    /// Monotonic local session identifier when bound to a Noise transport connection.
+    pub session_id: Option<u64>,
 }
 
-/// Pluggable handler for `control.sock` traffic (`ofo-controller` / `ofo-target`).
+/// Pluggable handler for `control.sock` and authenticated remote Target traffic (`ofo-controller` / `ofo-target`).
 pub trait LocalCommandHandler: Send + Sync {
     fn capability_list(&self) -> BoxFuture<'_, Result<pb::CapabilityList, NodeError>>;
 
@@ -313,6 +318,9 @@ pub trait LocalCommandHandler: Send + Sync {
             Ok(tok)
         })
     }
+
+    /// Invoked when an authenticated transport session closes so session-bound tokens can be discarded.
+    fn session_closed(&self, _ctx: CommandContext) {}
 
     fn handle_command(
         &self,
@@ -341,7 +349,15 @@ pub trait LocalCommandHandler: Send + Sync {
 pub struct PairingSessionInfo {
     pub pattern: String,
     pub timeout_secs: u32,
+    pub listen_addrs: Vec<String>,
+    pub qr_payload: Option<String>,
     pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSasInfo {
+    pub peer_display_id: String,
+    pub sas_code: String,
 }
 
 /// Pluggable hook for initiating single-flight Pairing Mode (`ofo-target` / `ofo-controller`).
@@ -351,7 +367,45 @@ pub trait PairingHandler: Send + Sync {
         pattern: HandshakePattern,
         timeout_secs: u32,
     ) -> BoxFuture<'_, Result<PairingSessionInfo, NodeError>>;
+
+    /// Returns any in-flight Target `short_code` SAS challenge awaiting local Target owner confirmation.
+    fn pending_sas(&self) -> Option<PendingSasInfo> {
+        None
+    }
+
+    /// Delivers the local Target owner's approval/rejection of the active 6-digit SAS code.
+    fn confirm_pending_sas(&self, _approved: bool) -> Result<(), NodeError> {
+        Err(NodeError::InvalidArgument(
+            "no active SAS pairing confirmation is pending".into(),
+        ))
+    }
 }
+
+/// Snapshot of active Target LAN listener & privacy-preserving mDNS advertisement state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DiscoveryStatus {
+    pub listening_port: Option<u16>,
+    pub advertised_hostname: Option<String>,
+}
+
+/// Optional reactive hook notified when Target visibility changes or queried by `admin.status`.
+pub trait DiscoveryObserver: Send + Sync {
+    fn on_visibility_changed(&self, _visibility: Visibility) -> Result<(), NodeError> {
+        Ok(())
+    }
+
+    fn discovery_status(&self) -> DiscoveryStatus {
+        DiscoveryStatus::default()
+    }
+}
+
+/// Default no-op [`DiscoveryObserver`] when no LAN advertiser is attached.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopDiscoveryObserver;
+
+impl DiscoveryObserver for NoopDiscoveryObserver {}
+
+static NOOP_DISCOVERY_OBSERVER: NoopDiscoveryObserver = NoopDiscoveryObserver;
 
 /// Runtime trait passed to `ControlServer` and `AdminServer`.
 pub trait NodeRuntime: Send + Sync {
@@ -359,9 +413,12 @@ pub trait NodeRuntime: Send + Sync {
     fn command_handler(&self) -> &dyn LocalCommandHandler;
     fn pairing_handler(&self) -> &dyn PairingHandler;
     fn local_auth(&self) -> &dyn FreshLocalAuth;
+    fn discovery_observer(&self) -> &dyn DiscoveryObserver {
+        &NOOP_DISCOVERY_OBSERVER
+    }
 }
 
-/// Phase 1 default command handler validating catalog schemas and local Tier 9 Kill.
+/// Default command handler validating catalog schemas and local Tier 9 Kill.
 pub struct DefaultCommandHandler {
     node: Arc<OfoNode>,
 }
@@ -401,11 +458,30 @@ impl LocalCommandHandler for DefaultCommandHandler {
 
     fn handle_command(
         &self,
-        _ctx: CommandContext,
+        ctx: CommandContext,
         cmd: pb::Command,
     ) -> BoxFuture<'_, Vec<pb::Frame>> {
         Box::pin(async move {
             let req_id = cmd.meta.as_ref().map(|m| m.id.clone()).unwrap_or_default();
+            let self_id = *self.node.identity().node_id();
+            let actor_id = ctx.authenticated_source_node.unwrap_or(self_id);
+
+            if ctx.authenticated_source_node.is_some() {
+                let Some(meta) = cmd.meta.as_ref() else {
+                    return vec![error_frame(
+                        req_id,
+                        pb::ErrorCode::InvalidArgs,
+                        "Command is missing request metadata.",
+                    )];
+                };
+                if meta.target_node.as_slice() != self_id {
+                    return vec![error_frame(
+                        req_id,
+                        pb::ErrorCode::Denied,
+                        "Request target does not match this node.",
+                    )];
+                }
+            }
 
             let def = match validate_builtin_command(&cmd) {
                 Ok(def) => def,
@@ -433,13 +509,26 @@ impl LocalCommandHandler for DefaultCommandHandler {
                         "This node is running in controller-only mode.",
                     )];
                 };
+                if ctx.authenticated_source_node.is_some() {
+                    let allowed = matches!(
+                        target_db.get_controller_grant(&actor_id, def.id),
+                        Ok(Some(pol)) if pol != GrantPolicy::Off
+                    );
+                    if !allowed {
+                        return vec![error_frame(
+                            req_id,
+                            pb::ErrorCode::Denied,
+                            "Refused: remote stop is not allowed for this controller.",
+                        )];
+                    }
+                }
                 let now_ms = boottime_now_ms();
                 if let Err(err) = target_db.set_killed(true, Some(now_ms)) {
                     return vec![error_frame(req_id, pb::ErrorCode::Denied, err.to_string())];
                 }
                 let digest = *blake3::hash(def.id.as_bytes()).as_bytes();
                 let _ = self.node.audit_db().append(
-                    *self.node.identity().node_id(),
+                    actor_id,
                     def.id,
                     pb::Status::Killed as u32,
                     digest,
@@ -458,18 +547,40 @@ impl LocalCommandHandler for DefaultCommandHandler {
                 }];
             }
 
-            if let Some(target_db) = self.node.target_db()
-                && let Ok(state) = target_db.node_state()
-                && state.killed
-            {
-                return vec![error_frame(
-                    req_id,
-                    pb::ErrorCode::Killed,
-                    "Remote control is stopped on this device.",
-                )];
+            if let Some(target_db) = self.node.target_db() {
+                if let Ok(state) = target_db.node_state()
+                    && state.killed
+                {
+                    return vec![error_frame(
+                        req_id,
+                        pb::ErrorCode::Killed,
+                        "Remote control is stopped on this device.",
+                    )];
+                }
+                if ctx.authenticated_source_node.is_some() {
+                    let allowed = matches!(
+                        target_db.get_controller_grant(&actor_id, def.id),
+                        Ok(Some(pol)) if pol != GrantPolicy::Off
+                    );
+                    if !allowed {
+                        return vec![error_frame(
+                            req_id,
+                            pb::ErrorCode::Denied,
+                            format!("Refused: {} is not allowed for this controller.", def.id),
+                        )];
+                    }
+                }
             }
 
             if cmd.meta.as_ref().is_some_and(|m| m.dry_run) {
+                let digest = *blake3::hash(def.id.as_bytes()).as_bytes();
+                let _ = self.node.audit_db().append(
+                    actor_id,
+                    def.id,
+                    pb::Status::Ok as u32,
+                    digest,
+                    boottime_now_ms(),
+                );
                 return vec![pb::Frame {
                     freshness_token: None,
                     body: Some(pb::frame::Body::Result(pb::Result {
@@ -571,7 +682,7 @@ impl LocalCommandHandler for DefaultCommandHandler {
     }
 }
 
-/// Phase 1 default pairing hook until `ofo-target` / `ofo-controller` Noise pairing is attached.
+/// Default pairing hook used when no [`PairingCoordinator`] is attached.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DefaultPairingHandler;
 
@@ -594,6 +705,8 @@ impl PairingHandler for DefaultPairingHandler {
             Ok(PairingSessionInfo {
                 pattern: pattern_name.into(),
                 timeout_secs,
+                listen_addrs: Vec::new(),
+                qr_payload: None,
                 message: format!(
                     "Pairing mode ({pattern_name}) armed for {timeout_secs} s; attach transport listener to complete handshake."
                 ),
@@ -608,6 +721,7 @@ pub struct OfoNodeRuntime {
     command_handler: Arc<dyn LocalCommandHandler>,
     pairing_handler: Arc<dyn PairingHandler>,
     local_auth: Arc<dyn FreshLocalAuth>,
+    discovery_observer: Arc<dyn DiscoveryObserver>,
 }
 
 impl OfoNodeRuntime {
@@ -618,6 +732,7 @@ impl OfoNodeRuntime {
             command_handler,
             pairing_handler: Arc::new(DefaultPairingHandler),
             local_auth: Arc::new(SameUidLocalAuth),
+            discovery_observer: Arc::new(NoopDiscoveryObserver),
         }
     }
 
@@ -646,6 +761,10 @@ impl NodeRuntime for OfoNodeRuntime {
     fn local_auth(&self) -> &dyn FreshLocalAuth {
         &*self.local_auth
     }
+
+    fn discovery_observer(&self) -> &dyn DiscoveryObserver {
+        &*self.discovery_observer
+    }
 }
 
 pub struct OfoNodeRuntimeBuilder {
@@ -653,6 +772,7 @@ pub struct OfoNodeRuntimeBuilder {
     command_handler: Option<Arc<dyn LocalCommandHandler>>,
     pairing_handler: Option<Arc<dyn PairingHandler>>,
     local_auth: Option<Arc<dyn FreshLocalAuth>>,
+    discovery_observer: Option<Arc<dyn DiscoveryObserver>>,
 }
 
 impl OfoNodeRuntimeBuilder {
@@ -662,6 +782,7 @@ impl OfoNodeRuntimeBuilder {
             command_handler: None,
             pairing_handler: None,
             local_auth: None,
+            discovery_observer: None,
         }
     }
 
@@ -680,6 +801,11 @@ impl OfoNodeRuntimeBuilder {
         self
     }
 
+    pub fn with_discovery_observer(mut self, observer: Arc<dyn DiscoveryObserver>) -> Self {
+        self.discovery_observer = Some(observer);
+        self
+    }
+
     pub fn build(self) -> OfoNodeRuntime {
         let command_handler = self
             .command_handler
@@ -690,11 +816,15 @@ impl OfoNodeRuntimeBuilder {
         let local_auth = self
             .local_auth
             .unwrap_or_else(|| Arc::new(SameUidLocalAuth));
+        let discovery_observer = self
+            .discovery_observer
+            .unwrap_or_else(|| Arc::new(NoopDiscoveryObserver));
         OfoNodeRuntime {
             node: self.node,
             command_handler,
             pairing_handler,
             local_auth,
+            discovery_observer,
         }
     }
 }

@@ -37,7 +37,7 @@ Ofo is built library-first around `libofo_node`, embedded behind Unix domain soc
 
 1. **The Target is the sole authority** *(with documented Controller-enforced guardrails: Tier 2 confirmation/speaker-match and fresh local Controller unlock for Tiers 3, 4, and 9)*. A Controller can only request; the Target decides what runs.
 2. **Transport, UI, and OS independence.** Core protocol and policy logic never depend on a specific UI, transport, or operating system.
-3. **No language model executes directly.** Default input runs strictly in deterministic grammar mode. Any opt-in local LLM fallback (Phase 6) may only propose a schema-validated `Command` or `Plan`.
+3. **No language model executes directly.** Default input runs strictly in deterministic grammar mode. Any opt-in local LLM fallback may only propose a schema-validated `Command` or `Plan`.
 
 ### Subsystem Isolation & Threat Scope
 
@@ -123,7 +123,6 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## Build Phases
 
-* **Phase 2:** Single-flight mode-locked pairing (`Noise_XX` SAS commit-then-reveal & `Noise_XXpsk3` QR), `Noise_IK` monotonic counter, sleep-counting freshness tokens, warm mDNS, Happy-Eyeballs reconnection, Android FGS, `> 60 s` suspend/resume expiry verification.
 * **Phase 3:** `ofo-voice` native pipeline + Flutter UI, Quick Actions, and desktop mini-HUD.
 * **Phase 4:** Windows (`Job Objects`) and macOS Targets + Linux `ofo-elevate` with non-interruptible `pkg.install`.
 * **Phase 5:** Cross-platform OS-bonded BLE GATT transport with framing and window/ACK flow control.

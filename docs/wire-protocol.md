@@ -1,4 +1,4 @@
-# Ofo wire protocol: framing and vectors (Phase 0 draft)
+# Ofo wire protocol: framing and vectors
 
 Schema: `schemas/proto/ofo/ofo.proto`. Vectors: `docs/vectors/ofo-vectors.json`.
 
@@ -32,7 +32,7 @@ Schema: `schemas/proto/ofo/ofo.proto`. Vectors: `docs/vectors/ofo-vectors.json`.
 
 ## Tests each implementation must also pass (not byte vectors)
 
-`cargo test` (`ofo-vectors` and `ofo-proto`) covers the handshake and wire checks against `snow`. The rest need Ofo runtime code (Phase 1 and 2).
+`cargo test` (`ofo-vectors` and `ofo-proto`) covers the handshake and wire checks against `snow`. The remaining runtime invariants are covered by `libofo_node` and `ofo-target` integration tests.
 
 - A changed preamble, wrong PSK or altered handshake message fails the handshake.
 - A commit that does not match the revealed nonce aborts pairing.

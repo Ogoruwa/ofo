@@ -1,4 +1,4 @@
-// Ofo wire protocol (Phase 0 draft). See docs/wire-protocol.md for framing and rules.
+// Ofo wire protocol. See docs/wire-protocol.md for framing and rules.
 syntax = "proto3";
 package ofo.v1;
 

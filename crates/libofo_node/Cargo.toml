@@ -6,8 +6,12 @@ license.workspace = true
 
 [dependencies]
 blake3.workspace = true
+bytes.workspace = true
+data-encoding.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
+if-addrs.workspace = true
+mdns-sd.workspace = true
 ofo-catalog = { path = "../ofo-catalog" }
 ofo-proto = { path = "../ofo-proto" }
 rusqlite.workspace = true
@@ -20,4 +24,5 @@ tokio-util.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+ofo-target = { path = "../ofo-target" }
 tempfile.workspace = true

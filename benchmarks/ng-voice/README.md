@@ -1,6 +1,6 @@
 # Nigerian English Voice Benchmark (`ng-voice`)
 
-Phase 0 offline benchmark for Ofo's local voice pipeline (`ofo-voice`), covering **all three** stages:
+Offline benchmark for Ofo's local voice pipeline (`ofo-voice`), covering **all three** stages:
 
 1. **KWS (Wake Phrase):** True-accept rate on `"Ofo, listen"` (and custom 2–4 word phrases) vs. false-accepts per hour on background Nigerian TV/radio/music.
 2. **STT + Deterministic Intent Matching:** Word Error Rate (WER), top-1 / top-3 intent accuracy across the 27 `ofo-catalog` capabilities, unconfirmed Tier 2+ false-execution count (**must be 0**), and CPU latency (`< 1.5 s` end-of-speech budget).

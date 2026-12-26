@@ -5,6 +5,8 @@
 //! against an OS sleep-counting monotonic clock so system suspend cannot
 //! pause expiry or extend token lifetimes.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use rustix::time::{ClockId, clock_gettime};
 
 /// `freshness_token` validity window (30 seconds).
@@ -19,6 +21,56 @@ pub const MAX_PENDING_CHALLENGES_PER_CONTROLLER: usize = 3;
 pub const FILE_REF_TTL_MS: u64 = 300_000;
 /// Single-flight Pairing Mode window (90 seconds).
 pub const PAIRING_WINDOW_TTL_MS: u64 = 90_000;
+/// Default on-demand LAN session inactivity timeout (90 seconds; inside 60–120 s).
+pub const DEFAULT_SESSION_IDLE_TIMEOUT_MS: u64 = 90_000;
+/// Default selective application keepalive interval while an Action/challenge/stream is open (15 seconds).
+pub const DEFAULT_KEEPALIVE_INTERVAL_MS: u64 = 15_000;
+/// Half-open socket ACK deadline before `control.kill` opens a parallel `Noise_IK` session (1 second).
+pub const DEFAULT_KILL_ACK_TIMEOUT_MS: u64 = 1_000;
+
+/// Injectable sleep-counting monotonic clock source.
+pub trait ClockSource: Send + Sync {
+    fn now_ms(&self) -> u64;
+}
+
+/// Production clock backed by [`boottime_now_ms`] (`CLOCK_BOOTTIME`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BoottimeClockSource;
+
+impl ClockSource for BoottimeClockSource {
+    #[inline]
+    fn now_ms(&self) -> u64 {
+        boottime_now_ms()
+    }
+}
+
+/// Deterministic controllable clock for testing suspend/resume TTL expiration without sleeping.
+#[derive(Debug)]
+pub struct ManualClockSource {
+    now: AtomicU64,
+}
+
+impl ManualClockSource {
+    pub const fn new(initial_ms: u64) -> Self {
+        Self {
+            now: AtomicU64::new(initial_ms),
+        }
+    }
+
+    pub fn advance(&self, delta_ms: u64) -> u64 {
+        self.now.fetch_add(delta_ms, Ordering::SeqCst) + delta_ms
+    }
+
+    pub fn set(&self, ms: u64) {
+        self.now.store(ms, Ordering::SeqCst);
+    }
+}
+
+impl ClockSource for ManualClockSource {
+    fn now_ms(&self) -> u64 {
+        self.now.load(Ordering::SeqCst)
+    }
+}
 
 /// Returns current monotonic time in milliseconds, including time spent suspended.
 ///

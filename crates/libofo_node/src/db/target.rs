@@ -188,6 +188,41 @@ impl TargetDb {
         Ok(())
     }
 
+    /// Looks up a paired Controller by its 32-byte `controller_node_id`.
+    pub fn get_paired_controller(
+        &self,
+        controller_node_id: &[u8; 32],
+    ) -> Result<Option<PairedControllerRecord>, NodeError> {
+        let conn = self.conn.lock().expect("target.db mutex poisoned");
+        let row = conn
+            .query_row(
+                "SELECT controller_node_id, display_id, name, static_pubkey, paired_at_unix_ms, revoked
+                 FROM paired_controllers WHERE controller_node_id = ?1",
+                params![controller_node_id.as_slice()],
+                |row| {
+                    let cid: Vec<u8> = row.get(0)?;
+                    let display_id: String = row.get(1)?;
+                    let name: String = row.get(2)?;
+                    let pk: Vec<u8> = row.get(3)?;
+                    let paired_at: i64 = row.get(4)?;
+                    let revoked: i32 = row.get(5)?;
+                    Ok((cid, display_id, name, pk, paired_at, revoked))
+                },
+            )
+            .optional()?;
+        row.map(|(cid, display_id, name, pk, paired_at, revoked)| {
+            Ok(PairedControllerRecord {
+                controller_node_id: blob_to_32(&cid, "paired_controllers.controller_node_id")?,
+                display_id,
+                name,
+                static_pubkey: blob_to_32(&pk, "paired_controllers.static_pubkey")?,
+                paired_at_unix_ms: u64::try_from(paired_at).unwrap_or(0),
+                revoked: revoked != 0,
+            })
+        })
+        .transpose()
+    }
+
     pub fn list_paired_controllers(
         &self,
         include_revoked: bool,
@@ -381,6 +416,17 @@ impl TargetDb {
             ],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Resets `ik_seen_counters` for `controller_node_id` upon completing a fresh mutual pairing
+    /// ceremony (`Noise_XX` / `Noise_XXpsk3`), allowing re-pairing to recover from counter desync.
+    pub fn reset_ik_seen_counter(&self, controller_node_id: &[u8; 32]) -> Result<(), NodeError> {
+        let conn = self.conn.lock().expect("target.db mutex poisoned");
+        conn.execute(
+            "DELETE FROM ik_seen_counters WHERE controller_node_id = ?1",
+            params![controller_node_id.as_slice()],
+        )?;
         Ok(())
     }
 

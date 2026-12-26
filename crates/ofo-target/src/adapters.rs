@@ -61,7 +61,7 @@ impl AdapterFailure {
 }
 
 /// Hook for `ExecutionPlane::ElevatedRunner` capabilities (`pkg.install`, `service.restart`)
-/// wired in Phase 2 (`ofo-elevate`) or mocked in unit tests.
+/// wired to `ofo-elevate` or mocked in unit tests.
 pub trait ElevatedExecutor: Send + Sync {
     fn is_available(&self) -> bool;
     fn execute<'a>(

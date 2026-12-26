@@ -1,20 +1,22 @@
 //! `ofo`: command-line interface communicating with `ofod` over split `0600` local IPC sockets.
 
 use std::io::{self, BufRead, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use libofo_node::{
-    ADMIN_SOCK_NAME, CONTROL_SOCK_NAME, ControllerDb, IpcClient, Keystore, admin_ops,
-    build_admin_frame, check_file_mode_0600,
+    ADMIN_SOCK_NAME, AuditDb, CONTROL_SOCK_NAME, ControllerDb, IpcClient, Keystore, NodeMode,
+    OfoNode, PersistedTransportConfig, QrPairingPayload, admin_ops, build_admin_frame,
+    check_file_mode_0600, pair_with_qr, pair_with_short_code, resolve_advertisable_lan_addrs,
 };
 use ofo_controller::{
     IntentPipeline, PeerDirectory, PeerInfo, PipelineInput, PipelineOutcome, SessionManager,
-    UiSurfaceId,
+    TargetRef, UiSurfaceId,
 };
-use ofo_proto::pb;
+use ofo_proto::{DEFAULT_TCP_PORT, pb};
 
 #[derive(Debug, Parser)]
 #[command(name = "ofo", about = "Control your own devices locally via Ofo")]
@@ -56,7 +58,16 @@ enum Commands {
         /// Pairing mode locked for the 90-second window.
         #[arg(long, value_enum, default_value = "short-code")]
         mode: PairModeArg,
-        /// Remote Peer address (IP:PORT) when initiating pairing.
+        /// Friendly local alias for the remote Peer when initiating pairing.
+        #[arg(long)]
+        name: Option<String>,
+        /// Scanned QR payload JSON when initiating `--mode qr` pairing.
+        #[arg(long)]
+        qr: Option<String>,
+        /// Confirm (`true`) or reject (`false`) an active incoming Target SAS code.
+        #[arg(long)]
+        approve_sas: Option<bool>,
+        /// Remote Peer address (IP:PORT) when initiating pairing from this Controller.
         addr: Option<String>,
     },
     /// View or manage per-Controller authorization grants.
@@ -71,7 +82,10 @@ enum Commands {
     },
     /// Stop active remote Actions and block remote control (Tier 9), or clear the halt.
     Kill {
-        /// Re-enable remote control on this Target (requires Target Admin auth).
+        /// Target node ID, alias, or group (defaults to the local node).
+        #[arg(long)]
+        target: Option<String>,
+        /// Re-enable remote control on this local Target (requires Target Admin auth).
         #[arg(long)]
         clear: bool,
     },
@@ -257,10 +271,100 @@ fn print_frame_response(frame: &pb::Frame, json_output: bool) -> Result<(), Stri
     }
 }
 
+#[derive(Default)]
+struct DaemonStatusSnapshot {
+    reachable: bool,
+    mode: Option<String>,
+    display_id: Option<String>,
+    visibility: Option<String>,
+    killed: Option<bool>,
+    peer_count: Option<i64>,
+    listening_port: Option<u16>,
+    advertised_hostname: Option<String>,
+}
+
+async fn query_admin_status(admin_sock: &Path) -> DaemonStatusSnapshot {
+    let mut snap = DaemonStatusSnapshot::default();
+    let Ok(mut client) = IpcClient::connect(admin_sock).await else {
+        return snap;
+    };
+    let Ok(resp) = client
+        .request(build_admin_frame(admin_ops::STATUS, Vec::new()))
+        .await
+    else {
+        return snap;
+    };
+    let Some(pb::frame::Body::Result(res)) = resp.body else {
+        return snap;
+    };
+    snap.reachable = true;
+    for arg in res.values {
+        match (arg.name.as_str(), arg.value) {
+            ("mode", Some(pb::arg::Value::StringValue(s))) => snap.mode = Some(s),
+            ("display_id", Some(pb::arg::Value::StringValue(s))) => snap.display_id = Some(s),
+            ("visibility", Some(pb::arg::Value::StringValue(s))) => snap.visibility = Some(s),
+            ("killed", Some(pb::arg::Value::BoolValue(b))) => snap.killed = Some(b),
+            ("peer_count", Some(pb::arg::Value::IntValue(n))) => snap.peer_count = Some(n),
+            ("listening_port", Some(pb::arg::Value::IntValue(p))) => {
+                snap.listening_port = u16::try_from(p).ok();
+            }
+            ("advertised_hostname", Some(pb::arg::Value::StringValue(s))) => {
+                snap.advertised_hostname = Some(s);
+            }
+            _ => {}
+        }
+    }
+    snap
+}
+
+fn check_mdns_socket_reachability() -> (&'static str, String) {
+    match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => (
+            "permission_denied",
+            "blocked by OS permissions (PermissionDenied on local UDP socket)".into(),
+        ),
+        Err(err) => ("error", format!("UDP socket check failed: {err}")),
+        Ok(sock) => {
+            let mdns_group = Ipv4Addr::new(224, 0, 0, 251);
+            match sock.join_multicast_v4(&mdns_group, &Ipv4Addr::UNSPECIFIED) {
+                Ok(()) => ("ok", "ok (UDP/5353 multicast permitted)".into()),
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => (
+                    "permission_denied",
+                    "blocked by OS permissions (PermissionDenied joining mDNS multicast 224.0.0.251)"
+                        .into(),
+                ),
+                Err(err) => (
+                    "unavailable",
+                    format!(
+                        "UDP socket permitted, multicast join unavailable ({err}); LAN discovery may rely on cached endpoints"
+                    ),
+                ),
+            }
+        }
+    }
+}
+
+fn detect_linux_firewall_tools() -> (Vec<&'static str>, bool) {
+    let candidates = ["ufw", "firewall-cmd", "nft"];
+    let mut found = Vec::new();
+    if let Some(path_var) = std::env::var_os("PATH") {
+        let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+        for bin in candidates {
+            if dirs.iter().any(|dir| dir.join(bin).is_file()) {
+                found.push(bin);
+            }
+        }
+    }
+    let kernel_filter_active = Path::new("/sys/module/nf_tables").exists()
+        || Path::new("/proc/net/ip_tables_names").exists();
+    (found, kernel_filter_active)
+}
+
 async fn run_doctor(data_dir: &Path, json_output: bool) -> Result<(), String> {
     let control_sock = data_dir.join(CONTROL_SOCK_NAME);
     let admin_sock = data_dir.join(ADMIN_SOCK_NAME);
     let keyfile = data_dir.join("node.key");
+    let audit_db_path = data_dir.join("audit.db");
 
     let control_exists = control_sock.exists();
     let admin_exists = admin_sock.exists();
@@ -278,6 +382,99 @@ async fn run_doctor(data_dir: &Path, json_output: bool) -> Result<(), String> {
         false
     };
 
+    let admin_status = if admin_exists {
+        query_admin_status(&admin_sock).await
+    } else {
+        DaemonStatusSnapshot::default()
+    };
+
+    let transport_cfg = PersistedTransportConfig::load(data_dir);
+    let (transport_port, transport_port_note) = match (&admin_status.listening_port, &transport_cfg)
+    {
+        (Some(live_port), Ok(Some(cfg))) => (
+            *live_port,
+            format!(
+                "{live_port} (persisted fallback from {} in transport.json)",
+                cfg.fallback_from.unwrap_or(DEFAULT_TCP_PORT)
+            ),
+        ),
+        (Some(live_port), _) => {
+            let note = if *live_port == DEFAULT_TCP_PORT {
+                format!("{live_port} (default)")
+            } else {
+                format!("{live_port} (live listener)")
+            };
+            (*live_port, note)
+        }
+        (None, Ok(Some(cfg))) => (
+            cfg.port,
+            format!(
+                "{} (persisted fallback from {} in transport.json)",
+                cfg.port,
+                cfg.fallback_from.unwrap_or(DEFAULT_TCP_PORT)
+            ),
+        ),
+        (None, Ok(None)) => (
+            DEFAULT_TCP_PORT,
+            format!("{DEFAULT_TCP_PORT} (default; no transport.json fallback needed)"),
+        ),
+        (None, Err(err)) => (
+            DEFAULT_TCP_PORT,
+            format!("{DEFAULT_TCP_PORT} (transport.json unreadable: {err})"),
+        ),
+    };
+
+    let lan_addrs: Vec<String> = resolve_advertisable_lan_addrs(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        transport_port,
+    ))
+    .into_iter()
+    .map(|a| a.to_string())
+    .collect();
+
+    let (mdns_status_code, mdns_status_detail) = check_mdns_socket_reachability();
+
+    let mdns_privacy_status = if admin_status.mode.as_deref() == Some("controller") {
+        "silent (controller-only mode; never emits mDNS broadcasts)".to_owned()
+    } else if admin_status.visibility.as_deref() == Some("hidden") {
+        "silent (visibility is hidden; zero mDNS broadcast)".to_owned()
+    } else if let Some(host) = &admin_status.advertised_hostname {
+        format!(
+            "{host} (ephemeral randomized hostname; run `ofo visibility hidden` on untrusted Wi-Fi)"
+        )
+    } else if admin_status.reachable {
+        "silent (mDNS advertiser inactive; run `ofo visibility hidden` on untrusted Wi-Fi)"
+            .to_owned()
+    } else {
+        "not running (ephemeral randomized `ofo-<rand>.local.` when discoverable; use `ofo visibility hidden` on untrusted Wi-Fi)".to_owned()
+    };
+
+    let (firewall_tools, kernel_filter_active) = detect_linux_firewall_tools();
+    let firewall_note = if firewall_tools.is_empty() && !kernel_filter_active {
+        "no local firewall CLI detected; ensure trusted LAN allows TCP/15615 (or persisted port) and UDP/5353".to_owned()
+    } else {
+        let tools_label = if firewall_tools.is_empty() {
+            "kernel packet filter".to_owned()
+        } else {
+            firewall_tools.join(", ")
+        };
+        format!(
+            "detected {tools_label}; if remote connections time out on a trusted LAN, allow TCP/{transport_port} and UDP/5353"
+        )
+    };
+
+    let audit_exists = audit_db_path.exists();
+    let (audit_integrity, audit_entries, audit_error) = if audit_exists {
+        match AuditDb::open(&audit_db_path).and_then(|db| db.verify_integrity()) {
+            Ok(report) => (Some("ok"), Some(report.entry_count), None),
+            Err(err) => (Some("corrupted"), None, Some(err.to_string())),
+        }
+    } else {
+        (None, None, None)
+    };
+
+    let troubleshooting_note = "If a paired peer is reachable on the LAN but silently drops connections, its Noise_IK handshake counter may be out of sync; re-pair both devices with `ofo pair`.";
+
     let polkit_ok = Path::new("/etc/polkit-1/rules.d").exists()
         || Path::new("/usr/share/polkit-1/rules.d").exists();
 
@@ -293,9 +490,33 @@ async fn run_doctor(data_dir: &Path, json_output: bool) -> Result<(), String> {
                 "admin_sock_present": admin_exists,
                 "admin_sock_mode_0600": admin_mode_ok,
                 "daemon_responsive": daemon_ping,
+                "admin_status": {
+                    "reachable": admin_status.reachable,
+                    "mode": admin_status.mode,
+                    "display_id": admin_status.display_id,
+                    "visibility": admin_status.visibility,
+                    "killed": admin_status.killed,
+                    "peer_count": admin_status.peer_count,
+                    "listening_port": admin_status.listening_port,
+                    "advertised_hostname": admin_status.advertised_hostname,
+                },
+                "transport_port": transport_port,
+                "transport_port_note": transport_port_note,
+                "lan_addresses": lan_addrs,
+                "mdns_udp_5353_status": mdns_status_code,
+                "mdns_udp_5353_detail": mdns_status_detail,
+                "mdns_privacy_status": mdns_privacy_status,
+                "firewall_tools": firewall_tools,
+                "kernel_filter_active": kernel_filter_active,
+                "firewall_note": firewall_note,
+                "audit_db_present": audit_exists,
+                "audit_integrity": audit_integrity,
+                "audit_entry_count": audit_entries,
+                "audit_error": audit_error,
                 "keyfile_present": key_exists,
                 "keyfile_mode_0600": key_mode_ok,
                 "polkit_rules_dir_present": polkit_ok,
+                "troubleshooting_note": troubleshooting_note,
             }))
             .unwrap_or_default()
         );
@@ -317,6 +538,44 @@ async fn run_doctor(data_dir: &Path, json_output: bool) -> Result<(), String> {
             "daemon ping:  {}",
             if daemon_ping { "ok" } else { "unreachable" }
         );
+        if admin_status.reachable {
+            println!(
+                "node status:  {} (mode: {}, visibility: {}, killed: {}, peers: {})",
+                admin_status.display_id.as_deref().unwrap_or("unknown"),
+                admin_status.mode.as_deref().unwrap_or("unknown"),
+                admin_status.visibility.as_deref().unwrap_or("n/a"),
+                admin_status
+                    .killed
+                    .map(|k| if k { "yes" } else { "no" })
+                    .unwrap_or("n/a"),
+                admin_status
+                    .peer_count
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "n/a".into()),
+            );
+        } else {
+            println!("node status:  admin.sock unreachable");
+        }
+        println!("tcp port:     {transport_port_note}");
+        println!(
+            "lan addrs:    {}",
+            if lan_addrs.is_empty() {
+                "none".into()
+            } else {
+                lan_addrs.join(", ")
+            }
+        );
+        println!("mdns socket:  {mdns_status_detail}");
+        println!("mdns privacy: {mdns_privacy_status}");
+        println!("firewall:     {firewall_note}");
+        println!(
+            "audit chain:  {}",
+            match (audit_integrity, audit_entries, &audit_error) {
+                (Some("ok"), Some(count), _) => format!("ok ({count} entries verified)"),
+                (Some(_), _, Some(err)) => format!("failed ({err})"),
+                _ => "absent".into(),
+            }
+        );
         println!(
             "keyfile:      {} (0600: {})",
             if key_exists { "present" } else { "missing" },
@@ -326,6 +585,7 @@ async fn run_doctor(data_dir: &Path, json_output: bool) -> Result<(), String> {
             "polkit dir:   {}",
             if polkit_ok { "present" } else { "absent" }
         );
+        println!("note:         {troubleshooting_note}");
     }
 
     Ok(())
@@ -365,19 +625,28 @@ fn load_local_directory(data_dir: &Path) -> PeerDirectory {
         self_label = identity.display_id().to_owned();
     }
 
-    let mut dir = PeerDirectory::new(self_id, self_label, false);
     let cdb_path = data_dir.join("controller.db");
+    let tdb_path = data_dir.join("target.db");
+    let self_is_controller_only = cdb_path.exists() && !tdb_path.exists();
+
+    let mut dir = PeerDirectory::new(self_id, self_label, self_is_controller_only);
     if cdb_path.exists()
         && let Ok(cdb) = ControllerDb::open(&cdb_path)
         && let Ok(peers) = cdb.list_peers(false)
     {
         for p in peers {
-            let label = if p.name.is_empty() {
-                p.display_id
+            let (label, alias) = if p.name.is_empty() {
+                (p.display_id, None)
+            } else if p.name != p.display_id {
+                (p.name, Some(p.display_id))
             } else {
-                p.name
+                (p.name, None)
             };
-            dir.upsert_peer(PeerInfo::new(p.node_id, label));
+            let mut info = PeerInfo::new(p.node_id, label);
+            if let Some(a) = alias {
+                info = info.with_aliases([a]);
+            }
+            dir.upsert_peer(info);
         }
     }
     dir
@@ -386,6 +655,7 @@ fn load_local_directory(data_dir: &Path) -> PeerDirectory {
 async fn send_control_command(
     data_dir: &Path,
     target_node: [u8; 32],
+    batch_id: Option<Vec<u8>>,
     cap: &str,
     args: Vec<pb::Arg>,
     dry_run: bool,
@@ -428,7 +698,7 @@ async fn send_control_command(
                 issued_at_unix_ms,
                 dry_run,
             }),
-            batch_id: None,
+            batch_id,
             capability: cap.to_owned(),
             args,
         })),
@@ -439,6 +709,34 @@ async fn send_control_command(
         .map_err(|e| format!("command failed: {e}"))?;
     if let Some(last) = frames.last() {
         print_frame_response(last, json)?;
+    }
+    Ok(())
+}
+
+async fn fan_out_control_command(
+    data_dir: &Path,
+    target_nodes: &[[u8; 32]],
+    cap: &str,
+    args: Vec<pb::Arg>,
+    dry_run: bool,
+    json: bool,
+) -> Result<(), String> {
+    let shared_batch_id = if target_nodes.len() > 1 {
+        Some(random_16()?)
+    } else {
+        None
+    };
+    for &target_node in target_nodes {
+        send_control_command(
+            data_dir,
+            target_node,
+            shared_batch_id.clone(),
+            cap,
+            args.clone(),
+            dry_run,
+            json,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -454,15 +752,11 @@ async fn dispatch_pipeline_output(
     }
     match output.outcome {
         PipelineOutcome::Ready(cmd) => {
-            let target_node = cmd
-                .target
-                .nodes()
-                .first()
-                .map(|n| n.node_id)
-                .unwrap_or([0u8; 32]);
-            send_control_command(
+            let target_nodes: Vec<[u8; 32]> =
+                cmd.target.nodes().iter().map(|n| n.node_id).collect();
+            fan_out_control_command(
                 data_dir,
-                target_node,
+                &target_nodes,
                 cmd.capability.as_str(),
                 cmd.to_proto_args(),
                 false,
@@ -550,8 +844,14 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 .await
             }
         },
-        Commands::Kill { clear } => {
+        Commands::Kill { target, clear } => {
             if clear {
+                if target.is_some() {
+                    return Err(
+                        "Refused: clearing a Tier 9 halt is strictly a local Target Admin action (`ofo kill --clear` on that device)."
+                            .into(),
+                    );
+                }
                 send_admin(
                     &data_dir,
                     admin_ops::KILL_SET,
@@ -561,9 +861,16 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 .await
             } else {
                 let dir = load_local_directory(&data_dir);
-                send_control_command(
+                let target_nodes: Vec<[u8; 32]> = match dir.resolve(target.as_deref()) {
+                    Ok(TargetRef::Node(node)) => vec![node.node_id],
+                    Ok(TargetRef::Group { members, .. }) => {
+                        members.into_iter().map(|m| m.node_id).collect()
+                    }
+                    Err(err) => return Err(format!("Refused: {err}")),
+                };
+                fan_out_control_command(
                     &data_dir,
-                    dir.self_node_id(),
+                    &target_nodes,
                     "control.kill",
                     Vec::new(),
                     false,
@@ -572,16 +879,122 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 .await
             }
         }
-        Commands::Pair { mode, addr } => {
-            let mode_str = match mode {
-                PairModeArg::ShortCode => "short_code",
-                PairModeArg::Qr => "qr",
-            };
-            let mut args = vec![str_arg("mode", mode_str)];
-            if let Some(a) = addr {
-                args.push(str_arg("addr", a));
+        Commands::Pair {
+            mode,
+            name,
+            qr,
+            approve_sas,
+            addr,
+        } => {
+            if let Some(approved) = approve_sas {
+                return send_admin(
+                    &data_dir,
+                    admin_ops::PAIR_CONFIRM,
+                    vec![bool_arg("approved", approved)],
+                    json,
+                )
+                .await;
             }
-            send_admin(&data_dir, admin_ops::PAIR_START, args, json).await
+
+            if addr.is_some() || qr.is_some() {
+                let node = OfoNode::open(&data_dir, NodeMode::Controller)
+                    .map_err(|e| format!("Failed to open local Controller storage: {e}"))?;
+                let peer_alias = name.unwrap_or_default();
+
+                let print_outcome = |outcome: libofo_node::PairingOutcome| {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "status": "paired",
+                                "peer_display_id": outcome.peer_display_id,
+                                "addr": outcome.remote_addr.to_string(),
+                            }))
+                            .unwrap_or_default()
+                        );
+                    } else {
+                        println!(
+                            "Paired with {} at {}. Grant permissions on that device before sending commands.",
+                            outcome.peer_display_id, outcome.remote_addr
+                        );
+                    }
+                };
+
+                match mode {
+                    PairModeArg::ShortCode => {
+                        let raw_addr = addr.ok_or_else(|| {
+                            "Provide a Target address (`ofo pair IP:PORT`) to pair by short code."
+                                .to_string()
+                        })?;
+                        let sock_addr: SocketAddr = raw_addr.parse().map_err(|e| {
+                            format!("Invalid Target address `{raw_addr}` (expected IP:PORT): {e}")
+                        })?;
+                        let outcome = pair_with_short_code(
+                            &node,
+                            sock_addr,
+                            &peer_alias,
+                            |peer_display, sas_code| async move {
+                                print!(
+                                    "Pairing code for {peer_display}: {sas_code}\nDoes this match the code on the target device? [y/N]: "
+                                );
+                                let _ = io::stdout().flush();
+                                let read_res = tokio::task::spawn_blocking(|| {
+                                    let mut l = String::new();
+                                    io::stdin().lock().read_line(&mut l).map(|_| l)
+                                })
+                                .await;
+                                let line = match read_res {
+                                    Ok(Ok(l)) => l,
+                                    _ => return false,
+                                };
+                                matches!(
+                                    line.trim().to_ascii_lowercase().as_str(),
+                                    "y" | "yes"
+                                )
+                            },
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+
+                        print_outcome(outcome);
+                        Ok(())
+                    }
+                    PairModeArg::Qr => {
+                        let qr_raw = qr.ok_or_else(|| {
+                            "Provide the scanned QR payload via `--qr '<json>'` for QR pairing."
+                                .to_string()
+                        })?;
+                        let payload =
+                            QrPairingPayload::decode_json(&qr_raw).map_err(|e| e.to_string())?;
+                        let override_addr = match addr {
+                            Some(raw_addr) => Some(raw_addr.parse::<SocketAddr>().map_err(|e| {
+                                format!(
+                                    "Invalid Target address `{raw_addr}` (expected IP:PORT): {e}"
+                                )
+                            })?),
+                            None => None,
+                        };
+                        let outcome = pair_with_qr(&node, &payload, override_addr, &peer_alias)
+                            .await
+                            .map_err(|e| e.to_string())?;
+
+                        print_outcome(outcome);
+                        Ok(())
+                    }
+                }
+            } else {
+                let pattern_str = match mode {
+                    PairModeArg::ShortCode => "short_code",
+                    PairModeArg::Qr => "qr",
+                };
+                send_admin(
+                    &data_dir,
+                    admin_ops::PAIR_START,
+                    vec![str_arg("pattern", pattern_str)],
+                    json,
+                )
+                .await
+            }
         }
         Commands::Policy { action } => match action {
             PolicyAction::List => {
@@ -643,7 +1056,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             let mut sessions = SessionManager::new();
             let pipeline = IntentPipeline::new();
             let mut pi = PipelineInput::from_text(&phrase);
-            if let Some(t) = target {
+            if let Some(t) = target.clone() {
                 pi = pi.with_target(t);
             }
             if explain {
@@ -656,9 +1069,16 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             }
             // Allow direct built-in capability IDs in addition to natural phrasing.
             if let Some(def) = ofo_catalog::lookup(&phrase) {
-                return send_control_command(
+                let target_nodes: Vec<[u8; 32]> = match directory.resolve(target.as_deref()) {
+                    Ok(TargetRef::Node(node)) => vec![node.node_id],
+                    Ok(TargetRef::Group { members, .. }) => {
+                        members.into_iter().map(|m| m.node_id).collect()
+                    }
+                    Err(err) => return Err(format!("Refused: {err}")),
+                };
+                return fan_out_control_command(
                     &data_dir,
-                    directory.self_node_id(),
+                    &target_nodes,
                     def.id,
                     Vec::new(),
                     false,
@@ -717,4 +1137,87 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libofo_node::PeerRecord;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(1);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("ofo-cli-test-{tag}-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn load_local_directory_detects_controller_only_and_resolves_peer_aliases() {
+        let dir = TestDir::new("dir");
+        let node = OfoNode::open(&dir.0, NodeMode::Controller).unwrap();
+        let peer_id = [42u8; 32];
+        node.controller_db()
+            .unwrap()
+            .upsert_peer(&PeerRecord {
+                node_id: peer_id,
+                display_id: "OFO-PEER-0001".into(),
+                name: "workstation-01".into(),
+                static_pubkey: [11u8; 32],
+                paired_at_unix_ms: 1_798_156_800_000,
+                revoked: false,
+            })
+            .unwrap();
+
+        let directory = load_local_directory(&dir.0);
+        assert!(directory.self_is_controller_only());
+        assert!(directory.resolve(None).is_err());
+
+        let by_name = directory.resolve(Some("workstation-01")).unwrap();
+        assert_eq!(by_name.nodes()[0].node_id, peer_id);
+
+        let by_display_id = directory.resolve(Some("OFO-PEER-0001")).unwrap();
+        assert_eq!(by_display_id.nodes()[0].node_id, peer_id);
+
+        assert!(directory.resolve(Some("nonexistent")).is_err());
+    }
+
+    #[tokio::test]
+    async fn doctor_handles_controller_data_dir_with_persisted_port_and_audit() {
+        let dir = TestDir::new("doc");
+        let node = OfoNode::open(&dir.0, NodeMode::Controller).unwrap();
+        node.audit_db()
+            .append(
+                *node.identity().node_id(),
+                "device.battery",
+                0,
+                [1u8; 32],
+                10_000,
+            )
+            .unwrap();
+        PersistedTransportConfig {
+            port: 44_444,
+            fallback_from: Some(DEFAULT_TCP_PORT),
+        }
+        .save_atomic(&dir.0)
+        .unwrap();
+
+        run_doctor(&dir.0, true).await.unwrap();
+        run_doctor(&dir.0, false).await.unwrap();
+    }
 }

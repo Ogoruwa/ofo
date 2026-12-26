@@ -27,6 +27,7 @@ Ofo exists to fulfill four goals in strict balance:
 * **Bitsets, CLI, DB, OS APIs, & discovery:** Use `bitflags` (never manual bitmask wrapper structs), `clap` (never manual `std::env::args` parsers in `ofo` / `ofod` / `ofo-elevate`), `rusqlite` / `sqlx`, `rustix` / `windows-sys` (for safe OS sleep-counting clocks and process groups instead of raw `libc` FFI), `mdns-sd`, and `flutter_rust_bridge`.
 * **Standard collections first:** Prefer `std` collections and iterators unless a profile proves a bottleneck; if a specialized data structure is genuinely needed, reach for a vetted crate rather than writing custom hybrid containers.
 * **Write custom code strictly for Ofo's domain logic** (policy rules, intent grammar pipeline, and Threat Model invariants that underlying libraries do not express).
+* **Domain-based naming (no phase or `v1` leaks):** Never put build-phase numbers (`phase0`, `phase1`, `phase2`, ...) or explicit `v1` suffixes into file names, Rust symbols, CLI output, or code comments. Name files, tests, and symbols after the domain behavior they own (`transport.rs`, `pairing.rs`, `discovery.rs`). Reserve `v1` strictly for wire/cryptographic context strings (`"ofo:v1:node_id"`, `package ofo.v1;`, TXT `v=1`).
 
 ---
 

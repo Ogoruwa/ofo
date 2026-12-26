@@ -1,1 +1,1 @@
-//! Placeholder: implemented in a later phase.
+//! Native off-UI-thread RAM-only audio pipeline (unimplemented placeholder).

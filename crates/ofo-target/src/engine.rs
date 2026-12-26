@@ -126,20 +126,48 @@ impl TargetEngine {
         (list, hash)
     }
 
-    /// Issues a new 16-byte `freshness_token` bound to `controller_node_id`.
+    /// Issues a new 16-byte `freshness_token` bound to `controller_node_id` (local session).
     pub fn issue_freshness_token(&self, controller_node_id: NodeId) -> Result<[u8; 16], pb::Error> {
+        self.issue_session_freshness_token(controller_node_id, None)
+    }
+
+    /// Issues a new 16-byte `freshness_token` bound to `(controller_node_id, session_id)`.
+    pub fn issue_session_freshness_token(
+        &self,
+        controller_node_id: NodeId,
+        session_id: Option<u64>,
+    ) -> Result<[u8; 16], pb::Error> {
         let now_ms = self.clock.now_ms();
         self.freshness_tokens
             .lock()
             .expect("freshness mutex poisoned")
-            .issue(controller_node_id, now_ms)
+            .issue_for_session(controller_node_id, session_id, now_ms)
             .map_err(|_| make_error(Vec::new(), pb::ErrorCode::Denied, "Failed to issue token."))
+    }
+
+    /// Discards all `freshness_token`s bound to `(controller_node_id, session_id)` on session close.
+    pub fn discard_session_tokens(&self, controller_node_id: &NodeId, session_id: u64) {
+        self.freshness_tokens
+            .lock()
+            .expect("freshness mutex poisoned")
+            .discard_session(controller_node_id, session_id);
     }
 
     /// Handles a single `pb::Command` from an authenticated `controller_node_id`.
     pub async fn handle_command(
         &self,
         controller_node_id: NodeId,
+        cmd: pb::Command,
+    ) -> TargetResponse {
+        self.handle_command_in_session(controller_node_id, None, cmd)
+            .await
+    }
+
+    /// Handles a single `pb::Command` bound to an optional transport `session_id`.
+    pub async fn handle_command_in_session(
+        &self,
+        controller_node_id: NodeId,
+        session_id: Option<u64>,
         cmd: pb::Command,
     ) -> TargetResponse {
         let Some(meta) = cmd.meta.as_ref() else {
@@ -190,7 +218,12 @@ impl TargetEngine {
                 .freshness_tokens
                 .lock()
                 .expect("freshness mutex poisoned")
-                .validate(&controller_node_id, &meta.freshness_token, now_ms);
+                .validate_for_session(
+                    &controller_node_id,
+                    session_id,
+                    &meta.freshness_token,
+                    now_ms,
+                );
             if !valid {
                 return TargetResponse::Error(make_error(
                     request_id,
@@ -247,6 +280,17 @@ impl TargetEngine {
 
     /// Handles a single-Target ordered `pb::Plan` from an authenticated `controller_node_id`.
     pub async fn handle_plan(&self, controller_node_id: NodeId, plan: pb::Plan) -> TargetResponse {
+        self.handle_plan_in_session(controller_node_id, None, plan)
+            .await
+    }
+
+    /// Handles a single-Target ordered `pb::Plan` bound to an optional transport `session_id`.
+    pub async fn handle_plan_in_session(
+        &self,
+        controller_node_id: NodeId,
+        session_id: Option<u64>,
+        plan: pb::Plan,
+    ) -> TargetResponse {
         let Some(meta) = plan.meta.as_ref() else {
             return TargetResponse::Error(make_error(
                 Vec::new(),
@@ -319,7 +363,12 @@ impl TargetEngine {
             .freshness_tokens
             .lock()
             .expect("freshness mutex poisoned")
-            .validate(&controller_node_id, &meta.freshness_token, now_ms);
+            .validate_for_session(
+                &controller_node_id,
+                session_id,
+                &meta.freshness_token,
+                now_ms,
+            );
         if !valid {
             return TargetResponse::Error(make_error(
                 request_id,

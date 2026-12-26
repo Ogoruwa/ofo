@@ -30,6 +30,8 @@ pub mod admin_ops {
     pub const VISIBILITY_SET: &str = "admin.visibility.set";
     pub const KILL_SET: &str = "admin.kill.set";
     pub const PAIR_START: &str = "admin.pair.start";
+    pub const PAIR_STATUS: &str = "admin.pair.status";
+    pub const PAIR_CONFIRM: &str = "admin.pair.confirm";
     pub const PAIR_LIST: &str = "admin.pair.list";
     pub const PAIR_REVOKE: &str = "admin.pair.revoke";
     pub const POLICY_LIST: &str = "admin.policy.list";
@@ -214,6 +216,8 @@ async fn handle_control_conn(
         peer_uid,
         peer_pid,
         mode: runtime.node().mode(),
+        authenticated_source_node: None,
+        session_id: None,
     };
 
     while let Some(frame_res) = framed.next().await {
@@ -495,6 +499,13 @@ async fn handle_admin_command(
             {
                 values.push(int_arg("peer_count", peers.len() as i64));
             }
+            let disc = runtime.discovery_observer().discovery_status();
+            if let Some(port) = disc.listening_port {
+                values.push(int_arg("listening_port", i64::from(port)));
+            }
+            if let Some(host) = disc.advertised_hostname {
+                values.push(str_arg("advertised_hostname", host));
+            }
             ok_result(req_id, values, Vec::new())
         }
 
@@ -545,6 +556,9 @@ async fn handle_admin_command(
                 Err(err) => return err_frame(req_id, pb::ErrorCode::InvalidArgs, err.to_string()),
             };
             if let Err(err) = tdb.set_visibility(vis) {
+                return err_frame(req_id, pb::ErrorCode::Denied, err.to_string());
+            }
+            if let Err(err) = runtime.discovery_observer().on_visibility_changed(vis) {
                 return err_frame(req_id, pb::ErrorCode::Denied, err.to_string());
             }
             let digest = *blake3::hash(vis.as_str().as_bytes()).as_bytes();
@@ -615,7 +629,9 @@ async fn handle_admin_command(
             ) {
                 return err_f;
             }
-            let pattern_str = arg_str(&cmd.args, "pattern").unwrap_or("short_code");
+            let pattern_str = arg_str(&cmd.args, "pattern")
+                .or_else(|| arg_str(&cmd.args, "mode"))
+                .unwrap_or("short_code");
             let pattern = match pattern_str {
                 "short_code" | "short-code" => HandshakePattern::Xx,
                 "qr" => HandshakePattern::XxPsk3,
@@ -636,16 +652,56 @@ async fn handle_admin_command(
                 .start_pairing(pattern, timeout_secs)
                 .await
             {
-                Ok(info) => ok_result(
-                    req_id,
-                    vec![
+                Ok(info) => {
+                    let mut values = vec![
                         str_arg("pattern", info.pattern),
                         int_arg("timeout_secs", i64::from(info.timeout_secs)),
                         str_arg("message", info.message),
-                    ],
-                    Vec::new(),
-                ),
+                    ];
+                    if !info.listen_addrs.is_empty() {
+                        values.push(str_arg("listen_addrs", info.listen_addrs.join(",")));
+                    }
+                    if let Some(qr) = info.qr_payload {
+                        values.push(str_arg("qr_payload", qr));
+                    }
+                    ok_result(req_id, values, Vec::new())
+                }
                 Err(err) => err_frame(req_id, pb::ErrorCode::Denied, err.to_string()),
+            }
+        }
+
+        admin_ops::PAIR_STATUS => {
+            let mut values = Vec::new();
+            if let Some(pending) = runtime.pairing_handler().pending_sas() {
+                values.push(bool_arg("pending_sas", true));
+                values.push(str_arg("peer_display_id", pending.peer_display_id));
+                values.push(str_arg("sas_code", pending.sas_code));
+            } else {
+                values.push(bool_arg("pending_sas", false));
+            }
+            ok_result(req_id, values, Vec::new())
+        }
+
+        admin_ops::PAIR_CONFIRM => {
+            if let Err(err_f) = require_auth(
+                runtime,
+                AdminMutation::StartPairing,
+                peer_uid,
+                peer_pid,
+                &req_id,
+            ) {
+                return err_f;
+            }
+            let Some(approved) = arg_bool(&cmd.args, "approved") else {
+                return err_frame(
+                    req_id,
+                    pb::ErrorCode::InvalidArgs,
+                    "Missing required bool argument `approved`.",
+                );
+            };
+            match runtime.pairing_handler().confirm_pending_sas(approved) {
+                Ok(()) => ok_result(req_id, vec![bool_arg("approved", approved)], Vec::new()),
+                Err(err) => err_frame(req_id, pb::ErrorCode::InvalidArgs, err.to_string()),
             }
         }
 
@@ -693,7 +749,9 @@ async fn handle_admin_command(
             ) {
                 return err_f;
             }
-            let Some(peer_id) = arg_str(&cmd.args, "node_id") else {
+            let Some(peer_id) =
+                arg_str(&cmd.args, "node_id").or_else(|| arg_str(&cmd.args, "controller_node_id"))
+            else {
                 return err_frame(
                     req_id,
                     pb::ErrorCode::InvalidArgs,

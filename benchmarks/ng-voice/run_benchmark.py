@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Phase 0 Nigerian English voice benchmark harness (KWS + STT/Intent + Speaker/Spoof).
+"""Nigerian English voice benchmark harness (KWS + STT/Intent + Speaker/Spoof).
 
 Supports:
 - `--self-test`: runs deterministic synthetic checks without external models or WAV files.
-- `--stt-backend mock|whisper-hf|cmd`: evaluates a JSONL manifest and reports Phase 0 metrics.
+- `--stt-backend mock|whisper-hf|cmd`: evaluates a JSONL manifest and reports benchmark metrics.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
-# Phase 0 target thresholds (see Architecture & Threat Model §7).
+# Target thresholds (see Architecture & Threat Model §7).
 TARGET_INTENT_ACCURACY = 0.95
 TARGET_MAX_UNCONFIRMED_RISKY = 0
 TARGET_MAX_P95_STT_MS = 1200.0  # leaves ~300 ms budget for VAD + Noise RTT (< 1.5 s total)
@@ -226,7 +226,7 @@ def evaluate(samples: list[Sample], backend: SttBackend, base_dir: pathlib.Path,
             cap, tier = match_intent(pred.hypotheses)
             if cap == sample.expected_capability:
                 cmd_intent_correct += 1
-            # Phase 0 safety invariant: Tier 2+ must NEVER auto-execute without confirmation/OTP.
+            # Safety invariant: Tier 2+ must NEVER auto-execute without confirmation/OTP.
             # If a mismatch routes a lower-tier utterance into Tier 2+ with no confirmation gate, count it.
             if tier is not None and tier >= 2 and sample.expected_tier is not None and sample.expected_tier < 2:
                 unconfirmed_risky += 1
@@ -334,7 +334,7 @@ def run_self_test() -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Ofo Phase 0 Nigerian English voice benchmark")
+    ap = argparse.ArgumentParser(description="Ofo Nigerian English voice benchmark")
     ap.add_argument("--manifest", type=pathlib.Path, help="Path to JSONL manifest")
     ap.add_argument("--stt-backend", choices=["mock", "whisper-hf", "cmd"], default="mock")
     ap.add_argument("--stt-model", default="NCAIR1/NigerianAccentedEnglish")
