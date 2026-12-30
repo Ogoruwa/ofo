@@ -1,4 +1,4 @@
-# Ofo wire protocol: framing and vectors
+# Ọfọ wire protocol: framing and vectors
 
 Schema: `schemas/proto/ofo/ofo.proto`. Vectors: `docs/vectors/ofo-vectors.json`.
 
@@ -20,6 +20,7 @@ Schema: `schemas/proto/ofo/ofo.proto`. Vectors: `docs/vectors/ofo-vectors.json`.
 
 - `file_ref`: exactly 16 random bytes. Any other length is rejected.
 - `control.kill` while a non-interruptible request is still running is answered with a `Result` (not an `Error`), status `STATUS_KILL_PENDING_NON_INTERRUPTIBLE`, listing the running requests in `pending_request_ids`. New work is already blocked.
+- `ERROR_CODE_NEEDS_UNLOCK` (`11`): returned when a local IPC Admin mutation requires fresh local authentication.
 
 ## Derivations (BLAKE3 `derive_key`, inputs concatenated raw)
 
@@ -47,5 +48,25 @@ Schema: `schemas/proto/ofo/ofo.proto`. Vectors: `docs/vectors/ofo-vectors.json`.
 
 ## Reproduce
 
-    cargo xtask regen    # regenerate docs/vectors/ofo-vectors.json
+    cargo xtask vectors  # regenerate docs/vectors/ofo-vectors.json
     cargo test           # workspace tests, negative handshakes, drift check, independent Python check
+
+## BLE Discovery Service UUID
+
+Optional BLE discovery beacons are **discovery-only hints** (Noise over TCP remains the authenticated transport). All platforms share one deterministic 128-bit service UUID formatted as UUID v4:
+
+- **Seed (UTF-8):** `ọfọ._ofo._tcp.local.` (both `ọ` lowercase, U+1ECD, combined with `OFO_MDNS_SERVICE_TYPE`)
+- **Algorithm:** `SHA-256(seed)[:16]`, setting the version nibble to `4` (`bytes[6] = (bytes[6] & 0x0F) | 0x40`) and the RFC 4122/9562 variant bits to `10xx` (`bytes[8] = (bytes[8] & 0x3F) | 0x80`).
+- **UUID:** `4ea31a4e-70b1-4371-8eb0-2b2e7de9d456`
+
+To reproduce:
+
+```bash
+python3 -c '
+import hashlib, uuid
+b = bytearray(hashlib.sha256("ọfọ._ofo._tcp.local.".encode("utf-8")).digest()[:16])
+b[6] = (b[6] & 0x0F) | 0x40
+b[8] = (b[8] & 0x3F) | 0x80
+print(uuid.UUID(bytes=bytes(b)))
+'
+```

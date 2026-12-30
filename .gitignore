@@ -1,8 +1,21 @@
-target/
-
+.idea/
+.logs/
 .venv/
+.DS_Store
+__pycache__/
+*.py[cod]
+
+target/
+third_party/
+ui/android/build/
 
 *.db
+*.db-wal
+*.db-shm
 *.key
-benchmarks/*/recordings/
-models/
+*.tip
+*.tip.tmp
+*.anchor.enabled
+standard_otp.secrets.json
+/benches/*/recordings/
+/models/

@@ -5,4 +5,11 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+flutter_rust_bridge_codegen = { version = "=2.13.0", optional = true }
 ofo-vectors = { path = "../tools/vector-gen" }
+prost.workspace = true
+prost-types.workspace = true
+protox.workspace = true
+
+[features]
+codegen = ["dep:flutter_rust_bridge_codegen"]

@@ -1,22 +1,23 @@
-# Ofo
+# Ọfọ
 
-**Ofo** lets a person control a network of their own devices by text or voice, from any of them, without a cloud account or internet dependency.
+**Ọfọ** lets a person control a network of their own devices by text or voice, from any of them, without a cloud account or internet dependency.
 
 * **Guiding principle:** Privacy and security before convenience.
-* **Theme (*Measured Authority*):** Named after the Igbo *Ọfọ* (legitimate authority and spoken decree), Ofo's interface, CLI, and documentation are calm, plain, and direct—brief on routine success, clear in plain English about risk and consequences, honest about the difference between refusal, halt, and network failure, and never guessing silently.
+* **Theme (*Measured Authority*):** Named after the Igbo *Ọfọ* (legitimate authority and spoken decree), Ọfọ's interface, CLI, and documentation are calm, plain, and direct—brief on routine success, clear in plain English about risk and consequences, honest about the difference between refusal, halt, and network failure, and never guessing silently.
 
 ---
 
 ## Core Goals
 
 1. **Efficient speech-to-text:** Local by default, low latency (<1.5 s end-of-speech to Action on LAN), low battery use, and volatile RAM-only 16 kHz audio zeroed immediately after inference. Tuned and benchmarked first for English with Nigerian accents in noisy environments.
-2. **Accurate execution:** Deterministic grammar-constrained recognition paired with a fixed, unshadowable intent pipeline. Ofo does what was meant, or asks.
+2. **Accurate execution:** Deterministic grammar-constrained recognition paired with a fixed, unshadowable intent pipeline. Ọfọ does what was meant, or asks.
 3. **Safety:** Nothing destructive happens by accident or by an outsider. Pairing defaults to deny-all; destructive and privileged capabilities require authenticator-app OTPs and fresh local unlock; `cancel` and Tier 9 `control.kill` remain reachable at all times.
 4. **User freedom:** Owners define local aliases, macros, Scripts, Plugins, and per-Controller policies without surrendering keys, accounts, or transcripts.
+5. **Cross-platform interoperability:** Every Node — across Android, iOS, Linux, macOS, and Windows — speaks the same Noise-BLAKE3 + Protobuf wire protocol and discovery format so mobile and desktop devices pair and control each other seamlessly.
 
 ### Out of Scope (Initial Release)
 
-Ofo intentionally excludes:
+Ọfọ intentionally excludes:
 
 * Internet relays and remote routing
 * Screen streaming
@@ -33,7 +34,7 @@ Ofo intentionally excludes:
 
 ## Architectural Invariants
 
-Ofo is built library-first around `libofo_node`, embedded behind Unix domain sockets / named pipes in `ofod` on desktop (Linux, macOS, Windows) and in-process via FFI (`flutter_rust_bridge`) on mobile (Android, iOS).
+Ọfọ is built library-first around `libofo_node`, embedded behind Unix domain sockets / named pipes in `ofod` on desktop (Linux, macOS, Windows) and in-process via FFI (`flutter_rust_bridge`) on mobile (Android, iOS).
 
 1. **The Target is the sole authority** *(with documented Controller-enforced guardrails: Tier 2 confirmation/speaker-match and fresh local Controller unlock for Tiers 3, 4, and 9)*. A Controller can only request; the Target decides what runs.
 2. **Transport, UI, and OS independence.** Core protocol and policy logic never depend on a specific UI, transport, or operating system.
@@ -71,59 +72,58 @@ Ofo is built library-first around `libofo_node`, embedded behind Unix domain soc
 │   ├── ofo-proto/       # Wire framing, Noise-BLAKE3 primitives, replay guard, node_id, audit hash chain
 │   ├── ofo-catalog/     # Built-in semantic Capabilities, argument schemas, tiers, timeouts, templates
 │   ├── ofo-controller/  # Peer directory, groups, profiles, InteractionSessions, priority intent pipeline
-│   ├── ofo-target/      # Policy engine, Tier 3 OTP verifier, concurrency locks, process-tree executor
+│   ├── ofo-target/      # Policy engine, shared OTP store/verifier, concurrency locks, process-tree executor
+│   ├── ofo-keyring/     # Cross-platform OS keyring envelope & audit anchor store (keyring-core + Android JNI)
 │   ├── ofo-voice/       # Off-UI-thread RAM-only audio pipeline (denoiser, VAD, KWS, grammar STT, speaker ID)
 │   ├── libofo_node/     # Embeddable Node runtime wiring enabled roles, storage, transports, and APIs
+│   ├── ofo-ffi/         # Mobile `flutter_rust_bridge` v2.13 bindings & native Halt exports
 │   ├── ofod/            # Desktop daemon exposing libofo_node over Control API and Target Admin API IPC
-│   ├── ofo-cli/         # `ofo` CLI (run, shell, pair, policy, visibility, kill, log, doctor)
+│   ├── ofo-cli/         # `ofo` CLI (run, shell, pair, policy, visibility, kill, log, doctor, voice)
 │   └── ofo-elevate/     # Optional Linux root-owned Tier 4 runner with isolated policy and OTP secrets
+├── benchmarks/
+│   └── ng-voice/        # Python voice accuracy/latency benchmark harness
 ├── schemas/
 │   └── proto/ofo/       # Canonical Protocol Buffers schema (ofo.proto)
 ├── docs/
+│   ├── architecture.md              # Guiding principle, security invariants, terminology, copy rules
+│   ├── quickstart.md                # Setting up and running compiled targets on each platform
+│   ├── building.md                  # Building from source, feature flags, env vars, and xtask reference
+│   ├── platforms.md                 # Cross-platform feature matrix, known issues, and untested targets
+│   ├── voice-pack.md                # Voice-pack prep, bpe.vocab export, and fail-closed BLAKE3/CI gates
 │   ├── wire-protocol.md             # Wire framing, Noise handshakes, and BLAKE3 key-derivation spec
 │   └── vectors/ofo-vectors.json     # Runtime-generated Noise, SAS, node_id, and KDF test vectors
 ├── tools/
+│   ├── check_voice_pack_release.py  # Fail-closed CI gate requiring bundled models to be "cleared"
+│   ├── gen_voice_manifest.py        # Generates crates/ofo-voice/src/generated/models_manifest.rs
+│   ├── export_bpe_vocab.py          # Deterministic SentencePiece bpe.model -> bpe.vocab exporter
 │   ├── vector-gen/                  # Pinned vector generator (`ofo-vectors`) & negative handshake tests
-│   └── third_party_noise_check.py   # Independent from-spec Python Noise-BLAKE3 & KDF verifier (no snow)
-├── xtask/               # Protocol vector regeneration, drift checks, and cross-implementation verification
+│   └── vector_check.py              # Independent from-spec Python Noise-BLAKE3 & KDF verifier (no snow)
+├── xtask/               # Vectors, FFI codegen/builds/checks, and voice manifest/release commands
 └── ui/                  # Flutter client (`ofo_ozi`) for mobile, desktop, Quick Actions, and mini-HUD
 ```
 
 ---
 
-## Development & Verification
+## Documentation
 
-### Prerequisites
-
-* **Rust:** Pinned in `rust-toolchain.toml` (`rustfmt`, `clippy`).
-* **Python 3 (for independent cryptographic vector verification):** `blake3` and `cryptography` packages (automatically picked up from `.venv/bin/python` if present, or `$PYTHON` / `python3`).
-
-### Commands
-
-Run all workspace unit, integration, vector-drift, negative-handshake, and independent Python Noise-BLAKE3 tests:
-
-```bash
-cargo test
-```
-
-Regenerate `docs/vectors/ofo-vectors.json` from `tools/vector-gen` (never edit test vectors by hand):
-
-```bash
-cargo xtask regen
-```
-
-Format and lint the workspace:
-
-```bash
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-```
+| Document | Audience / Scope |
+| --- | --- |
+| [docs/architecture.md](docs/architecture.md) | Guiding principle, terminology, *Measured Authority* copy/visual rules, security invariants |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Building, testing, and verifying the Rust workspace, `ofod`, and CLI |
+| [ui/README.md](ui/README.md) | Flutter client (`ofo_ozi`), `OfoBridge`, mobile FFI builds, and UI tests |
+| [docs/voice-pack.md](docs/voice-pack.md) | Voice-pack directory layout, `bpe.vocab` export, BLAKE3 & release gates |
+| [docs/wire-protocol.md](docs/wire-protocol.md) | Wire framing, Noise handshakes, and BLAKE3 key-derivation spec |
+| [docs/quickstart.md](docs/quickstart.md) | Setting up and running compiled targets on each platform, pairing, and key notes |
+| [docs/building.md](docs/building.md) | Building from source, Cargo feature flags, OS keyring backends, and `xtask` commands |
+| [docs/platforms.md](docs/platforms.md) | Cross-platform feature matrix, known build quirks, and unimplemented items |
+| [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | Licenses and attribution for bundled models and native libraries |
+| [AGENTS.md](AGENTS.md) | Engineering, security, terminology, and copy rules for AI coding agents |
 
 ---
 
 ## Build Phases
 
-* **Phase 3:** `ofo-voice` native pipeline + Flutter UI, Quick Actions, and desktop mini-HUD.
-* **Phase 4:** Windows (`Job Objects`) and macOS Targets + Linux `ofo-elevate` with non-interruptible `pkg.install`.
-* **Phase 5:** Cross-platform OS-bonded BLE GATT transport with framing and window/ACK flow control.
-* **Phase 6:** Opt-in schema-constrained local LLM fallback, draft wizard, and OS-sandboxed Plugins.
+* **Phase 3:** `ofo-voice` native pipeline + Flutter UI, Quick Actions, and desktop mini-HUD *(core complete; remaining voice/audio polish moved to Phase 6)*.
+* **Phase 4:** Windows (`Job Objects`) and macOS Targets, Linux `ofo-elevate` with non-interruptible `pkg.install`, and OS-sandboxed Plugins.
+* **Phase 5:** Cross-platform OS-bonded BLE GATT transport with framing and window/ACK flow control ([third_party/ble.md](third_party/ble.md)).
+* **Phase 6:** Opt-in schema-constrained local LLM fallback and draft wizard; deferred Phase 3 voice/audio items (CoreML/XNNPACK execution provider benchmarking — never NNAPI, live speaker verification enrollment, `ng-voice` benchmark) and the thin local web client ([third_party/web.md](third_party/web.md)).

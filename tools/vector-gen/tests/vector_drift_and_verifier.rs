@@ -40,7 +40,7 @@ fn committed_vectors_have_zero_drift() {
 #[test]
 fn independent_python_noise_verifier_passes() {
     let root = repo_root();
-    let verifier = root.join("tools/third_party_noise_check.py");
+    let verifier = root.join("tools/vector_check.py");
     let vectors_path = root.join("docs/vectors/ofo-vectors.json");
     let py = python_bin(&root);
 
