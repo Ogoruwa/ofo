@@ -76,7 +76,7 @@ impl PipelineInput {
             hypotheses,
             origin: pb::Origin::Voice,
             target_override: None,
-            voice_confirm_allowed: true,
+            voice_confirm_allowed: false,
         }
     }
 

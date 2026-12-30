@@ -113,7 +113,11 @@ async fn split_0600_ipc_servers_enforce_auth_and_kill_latch() {
     let dir = TempDir::new().unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let node = Arc::new(OfoNode::open(dir.path(), NodeMode::Dual).unwrap());
-    let runtime = Arc::new(OfoNodeRuntime::new(Arc::clone(&node)));
+    let runtime = Arc::new(
+        OfoNodeRuntime::builder(Arc::clone(&node))
+            .with_local_auth(Arc::new(libofo_node::SameUidLocalAuth))
+            .build(),
+    );
 
     let control_path = dir.path().join(CONTROL_SOCK_NAME);
     let admin_path = dir.path().join(ADMIN_SOCK_NAME);
@@ -232,7 +236,7 @@ async fn split_0600_ipc_servers_enforce_auth_and_kill_latch() {
     // 5. Clear kill via admin.sock
     let unkill = admin_client
         .request(build_admin_frame(
-            admin_ops::KILL_SET,
+            admin_ops::KILL_LOCAL,
             vec![pb::Arg {
                 name: "killed".into(),
                 value: Some(pb::arg::Value::BoolValue(false)),
@@ -283,7 +287,9 @@ async fn admin_server_denies_mutation_when_fresh_local_auth_fails() {
         .unwrap();
     assert!(matches!(
         resp.body,
-        Some(pb::frame::Body::Error(e)) if e.code == pb::ErrorCode::Denied as i32
+        Some(pb::frame::Body::Error(e))
+            if e.code == pb::ErrorCode::NeedsUnlock as i32
+                || e.code == pb::ErrorCode::Denied as i32
     ));
     // Target state must remain unchanged (discoverable).
     assert_eq!(

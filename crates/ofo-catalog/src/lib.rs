@@ -176,6 +176,11 @@ bitflags::bitflags! {
         const MACOS   = 1 << 3;
         const IOS     = 1 << 4;
         const LINUX_ANDROID = Self::LINUX.bits() | Self::ANDROID.bits();
+        const ALL     = Self::LINUX.bits()
+            | Self::ANDROID.bits()
+            | Self::WINDOWS.bits()
+            | Self::MACOS.bits()
+            | Self::IOS.bits();
     }
 }
 
@@ -990,7 +995,7 @@ pub static BUILTIN_CAPABILITIES: [CapabilityDef; CapabilityId::COUNT] = [
         Tier::Kill,
         Tier::Kill.default_timeout_ms(),
         false,
-        PlatformSet::LINUX_ANDROID,
+        PlatformSet::ALL,
         ExecutionPlane::UserSession,
         NO_ARGS,
         &[

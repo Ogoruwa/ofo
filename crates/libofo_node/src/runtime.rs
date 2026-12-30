@@ -13,11 +13,16 @@ use rustix::fs::{FlockOperation, flock};
 use rustix::process::geteuid;
 
 use crate::clock::boottime_now_ms;
-use crate::db::{AuditDb, ControllerDb, GrantPolicy, TargetDb, Visibility};
+use crate::db::{
+    AuditDb, AuditTipAnchor, ControllerDb, EnvelopeAuditTipAnchor, GrantPolicy, TargetDb,
+    Visibility,
+};
 use crate::error::NodeError;
-use crate::identity::{Keystore, NodeIdentity, ensure_secure_dir};
+use crate::identity::{Keystore, NodeIdentity, NodeKeyEnvelope, ensure_secure_dir};
+use crate::settings::NodeSettings;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type AuditAnchorFactory = Box<dyn FnOnce(&str) -> Arc<dyn AuditTipAnchor>>;
 
 const LOCKFILE_NAME: &str = "ofod.lock";
 
@@ -97,6 +102,7 @@ pub struct OfoNode {
     controller_db: Option<ControllerDb>,
     target_db: Option<TargetDb>,
     audit_db: AuditDb,
+    settings: std::sync::Mutex<NodeSettings>,
 }
 
 impl std::fmt::Debug for OfoNode {
@@ -115,11 +121,60 @@ impl OfoNode {
     /// - `Target`: opens `target.db` and `audit.db`.
     /// - `Dual`: opens all three separate databases.
     pub fn open(data_dir: impl AsRef<Path>, mode: NodeMode) -> Result<Self, NodeError> {
+        Self::open_with_envelope(data_dir, mode, None)
+    }
+
+    /// Opens a Node for `data_dir`, wrapping `<data_dir>/node.key` with `envelope` when
+    /// available and anchoring `audit.db`'s tip in `anchor` (preferring an OS-keyring-backed
+    /// [`AuditTipAnchor`] outside `<data_dir>` over the file-backed [`EnvelopeAuditTipAnchor`]
+    /// fallback).
+    pub fn open_with_envelope(
+        data_dir: impl AsRef<Path>,
+        mode: NodeMode,
+        envelope: Option<Arc<dyn NodeKeyEnvelope>>,
+    ) -> Result<Self, NodeError> {
+        let anchor = envelope.as_ref().map(|env| {
+            Arc::new(EnvelopeAuditTipAnchor::new(
+                data_dir.as_ref().join("audit.tip"),
+                Arc::clone(env),
+            )) as Arc<dyn AuditTipAnchor>
+        });
+        Self::open_with_envelope_and_anchor(data_dir, mode, envelope, anchor)
+    }
+
+    /// Same as [`Self::open_with_envelope`], but accepts an explicit [`AuditTipAnchor`]
+    /// (for example an OS-keyring-backed anchor stored outside `<data_dir>`).
+    pub fn open_with_envelope_and_anchor(
+        data_dir: impl AsRef<Path>,
+        mode: NodeMode,
+        envelope: Option<Arc<dyn NodeKeyEnvelope>>,
+        anchor: Option<Arc<dyn AuditTipAnchor>>,
+    ) -> Result<Self, NodeError> {
+        Self::open_with_envelope_and_anchor_for_node(
+            data_dir,
+            mode,
+            envelope,
+            anchor.map(|a| {
+                Box::new(move |_display_id: &str| a)
+                    as Box<dyn FnOnce(&str) -> Arc<dyn AuditTipAnchor>>
+            }),
+        )
+    }
+
+    /// Opens a Node and builds a node-scoped [`AuditTipAnchor`] keyed by the loaded
+    /// node's `display_id`, so multiple data directories under one OS user never share
+    /// or overwrite each other's audit anchor.
+    pub fn open_with_envelope_and_anchor_for_node(
+        data_dir: impl AsRef<Path>,
+        mode: NodeMode,
+        envelope: Option<Arc<dyn NodeKeyEnvelope>>,
+        anchor_for_node: Option<AuditAnchorFactory>,
+    ) -> Result<Self, NodeError> {
         let data_dir = data_dir.as_ref().to_path_buf();
         ensure_secure_dir(&data_dir)?;
 
         let keystore = Keystore::for_data_dir(&data_dir);
-        let identity = keystore.load_or_generate()?;
+        let identity = keystore.load_or_generate_with_envelope(envelope.as_deref())?;
 
         let controller_db = if mode.has_controller() {
             Some(ControllerDb::open(&data_dir.join("controller.db"))?)
@@ -133,9 +188,27 @@ impl OfoNode {
             None
         };
 
-        let audit_db = AuditDb::open(&data_dir.join("audit.db"))?;
+        let audit_key = blake3::derive_key("ofo:v1:audit_mac", identity.private_key());
+        let anchor = anchor_for_node.map(|f| f(identity.display_id()));
+        let audit_db = match anchor {
+            Some(anchor) => {
+                AuditDb::open_keyed_with_anchor(&data_dir.join("audit.db"), audit_key, anchor)?
+            }
+            None => AuditDb::open_keyed(&data_dir.join("audit.db"), audit_key)?,
+        };
+        // Never refuse to start the node if audit verification fails or keyring is locked:
+        // start in restricted state so Kill/Halt, revocation, status, and review stay available.
+        if let Err(err) = audit_db.verify_integrity() {
+            eprintln!(
+                "ofo audit warning: starting in restricted mode ({}): {err}",
+                audit_db.health().as_str()
+            );
+        }
+
+        let settings = std::sync::Mutex::new(NodeSettings::load(&data_dir));
 
         Ok(Self {
+            settings,
             mode,
             data_dir,
             identity,
@@ -163,6 +236,34 @@ impl OfoNode {
 
     pub fn target_db(&self) -> Option<&TargetDb> {
         self.target_db.as_ref()
+    }
+
+    pub fn settings(&self) -> NodeSettings {
+        *self.settings.lock().expect("settings mutex poisoned")
+    }
+
+    /// Applies `changes` all-or-nothing: validated, audited, saved, then live.
+    pub fn update_settings(&self, changes: &[(&str, u64)]) -> Result<NodeSettings, NodeError> {
+        let mut current = self.settings.lock().expect("settings mutex poisoned");
+        let mut next = *current;
+        for (name, value) in changes {
+            next.set(name, *value)?;
+        }
+        let mut hasher = blake3::Hasher::new();
+        for (name, value, _) in next.fields() {
+            hasher.update(name.as_bytes());
+            hasher.update(&value.to_be_bytes());
+        }
+        self.audit_db.append(
+            *self.identity.node_id(),
+            crate::ipc::admin_ops::SETTINGS_SET,
+            pb::Status::Ok as u32,
+            *hasher.finalize().as_bytes(),
+            crate::clock::boottime_now_ms(),
+        )?;
+        next.save(&self.data_dir)?;
+        *current = next;
+        Ok(next)
     }
 
     pub const fn audit_db(&self) -> &AuditDb {
@@ -195,6 +296,7 @@ pub enum AdminMutation {
     SetKill,
     ClearKill,
     EnrollOtp,
+    SetSettings,
 }
 
 #[derive(Debug, Clone)]
@@ -228,6 +330,25 @@ impl FreshLocalAuth for SameUidLocalAuth {
     }
 }
 
+/// Default: same-UID callers may only make the node *safer* (latch Kill, revoke a Peer).
+/// Anything that loosens security needs an explicit [`FreshLocalAuth`] from the host.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RestrictiveLocalAuth;
+
+impl FreshLocalAuth for RestrictiveLocalAuth {
+    fn authorize(&self, ctx: &LocalAuthContext) -> Result<(), NodeError> {
+        SameUidLocalAuth.authorize(ctx)?;
+        match ctx.mutation {
+            AdminMutation::SetKill | AdminMutation::RevokePeer | AdminMutation::SetSettings => {
+                Ok(())
+            }
+            other => Err(NodeError::LocalAuthDenied(format!(
+                "{other:?} needs fresh local authentication, and none is configured"
+            ))),
+        }
+    }
+}
+
 /// Verifies the connecting Unix socket peer belongs to the same effective UID AND passes
 /// a fresh OS authentication prompt via `pkcheck` (when available).
 #[derive(Debug, Clone, Copy, Default)]
@@ -241,6 +362,9 @@ impl FreshLocalAuth for PolkitLocalAuth {
                 "missing peer PID for fresh local OS authentication".into(),
             ));
         };
+        // Synchronous `pkcheck` is intentional: IPC callers invoke `authorize()` inside
+        // `tokio::task::spawn_blocking`, and no hard timeout is set so an interactive OS
+        // authentication prompt is not aborted while the user is responding.
         let status = std::process::Command::new("pkcheck")
             .args([
                 "--process",
@@ -358,6 +482,7 @@ pub struct PairingSessionInfo {
 pub struct PendingSasInfo {
     pub peer_display_id: String,
     pub sas_code: String,
+    pub expires_at_boottime_ms: u64,
 }
 
 /// Pluggable hook for initiating single-flight Pairing Mode (`ofo-target` / `ofo-controller`).
@@ -367,6 +492,11 @@ pub trait PairingHandler: Send + Sync {
         pattern: HandshakePattern,
         timeout_secs: u32,
     ) -> BoxFuture<'_, Result<PairingSessionInfo, NodeError>>;
+
+    /// Returns `true` when Target Pairing Mode is currently armed and unexpired.
+    fn is_pairing_open(&self) -> bool {
+        false
+    }
 
     /// Returns any in-flight Target `short_code` SAS challenge awaiting local Target owner confirmation.
     fn pending_sas(&self) -> Option<PendingSasInfo> {
@@ -379,6 +509,9 @@ pub trait PairingHandler: Send + Sync {
             "no active SAS pairing confirmation is pending".into(),
         ))
     }
+
+    /// Cancels any active pairing window or pending SAS confirmation.
+    fn cancel_window(&self) {}
 }
 
 /// Snapshot of active Target LAN listener & privacy-preserving mDNS advertisement state.
@@ -397,6 +530,10 @@ pub trait DiscoveryObserver: Send + Sync {
     fn discovery_status(&self) -> DiscoveryStatus {
         DiscoveryStatus::default()
     }
+
+    fn discovered_endpoints(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Default no-op [`DiscoveryObserver`] when no LAN advertiser is attached.
@@ -407,6 +544,25 @@ impl DiscoveryObserver for NoopDiscoveryObserver {}
 
 static NOOP_DISCOVERY_OBSERVER: NoopDiscoveryObserver = NoopDiscoveryObserver;
 
+/// One-time Tier 3 OTP enrollment result returned over `admin.otp.enroll`.
+#[derive(Clone)]
+pub struct OtpEnrollmentInfo {
+    pub controller_display_id: String,
+    pub controller_node_id_hex: String,
+    pub secret_base32: String,
+    pub otpauth_uri: String,
+}
+
+impl std::fmt::Debug for OtpEnrollmentInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OtpEnrollmentInfo")
+            .field("controller_display_id", &self.controller_display_id)
+            .field("secret_base32", &"[redacted]")
+            .field("otpauth_uri", &"[redacted]")
+            .finish()
+    }
+}
+
 /// Runtime trait passed to `ControlServer` and `AdminServer`.
 pub trait NodeRuntime: Send + Sync {
     fn node(&self) -> &OfoNode;
@@ -415,6 +571,37 @@ pub trait NodeRuntime: Send + Sync {
     fn local_auth(&self) -> &dyn FreshLocalAuth;
     fn discovery_observer(&self) -> &dyn DiscoveryObserver {
         &NOOP_DISCOVERY_OBSERVER
+    }
+
+    /// Returns whether a paired Controller currently has a Tier 3 Standard OTP secret enrolled.
+    /// Defaults to `false` when no secret store is attached.
+    fn is_otp_enrolled(&self, _controller_node_id: &[u8; 32]) -> bool {
+        false
+    }
+
+    /// Optional mDNS/BLE warm discovery cache used to resolve paired peer endpoints when
+    /// `peer_endpoints` is empty or stale (e.g. after pairing as responder or DHCP renewal).
+    fn warm_cache(&self) -> Option<Arc<crate::transport::WarmDiscoveryCache>> {
+        None
+    }
+
+    /// Optional negative endpoint cache paired with [`Self::warm_cache`].
+    fn negative_cache(&self) -> Option<Arc<crate::transport::NegativeEndpointCache>> {
+        None
+    }
+
+    /// Ephemeral mDNS instance label currently advertised by this node (when discoverable).
+    fn mdns_label(&self) -> Option<String> {
+        None
+    }
+
+    /// Enrolls a Tier 3 Standard OTP secret for `controller_id`.
+    ///
+    /// Fails closed unless the host daemon attaches an OS-enveloped OTP store.
+    fn enroll_otp(&self, _controller_id: &str) -> Result<OtpEnrollmentInfo, NodeError> {
+        Err(NodeError::InvalidArgument(
+            "OTP enrollment is not configured on this daemon.".into(),
+        ))
     }
 }
 
@@ -527,7 +714,8 @@ impl LocalCommandHandler for DefaultCommandHandler {
                     return vec![error_frame(req_id, pb::ErrorCode::Denied, err.to_string())];
                 }
                 let digest = *blake3::hash(def.id.as_bytes()).as_bytes();
-                let _ = self.node.audit_db().append(
+                // Kill stays latched even if auditing fails, but the caller is told.
+                let audited = self.node.audit_db().append(
                     actor_id,
                     def.id,
                     pb::Status::Killed as u32,
@@ -539,12 +727,30 @@ impl LocalCommandHandler for DefaultCommandHandler {
                     body: Some(pb::frame::Body::Result(pb::Result {
                         request_id: req_id,
                         status: pb::Status::Killed as i32,
-                        values: Vec::new(),
+                        values: if audited.is_ok() {
+                            Vec::new()
+                        } else {
+                            vec![pb::Arg {
+                                name: "audit_recorded".into(),
+                                value: Some(pb::arg::Value::BoolValue(false)),
+                            }]
+                        },
                         files: Vec::new(),
                         items: Vec::new(),
                         pending_request_ids: Vec::new(),
                     })),
                 }];
+            }
+
+            // While audit is unavailable or failed, refuse all new remote AND self Commands
+            // (ControlKill is handled above and continues to work). Controllers receive only a
+            // short generic refusal with ERROR_CODE_DENIED — no integrity details.
+            if self.node.audit_db().is_restricted() {
+                return vec![error_frame(
+                    req_id,
+                    pb::ErrorCode::Denied,
+                    "Refused: this device is not accepting commands right now.",
+                )];
             }
 
             if let Some(target_db) = self.node.target_db() {
@@ -574,13 +780,24 @@ impl LocalCommandHandler for DefaultCommandHandler {
 
             if cmd.meta.as_ref().is_some_and(|m| m.dry_run) {
                 let digest = *blake3::hash(def.id.as_bytes()).as_bytes();
-                let _ = self.node.audit_db().append(
-                    actor_id,
-                    def.id,
-                    pb::Status::Ok as u32,
-                    digest,
-                    boottime_now_ms(),
-                );
+                if self
+                    .node
+                    .audit_db()
+                    .append(
+                        actor_id,
+                        def.id,
+                        pb::Status::Ok as u32,
+                        digest,
+                        boottime_now_ms(),
+                    )
+                    .is_err()
+                {
+                    return vec![error_frame(
+                        req_id,
+                        pb::ErrorCode::Denied,
+                        "Refused: the audit log could not be written.",
+                    )];
+                }
                 return vec![pb::Frame {
                     freshness_token: None,
                     body: Some(pb::frame::Body::Result(pb::Result {
@@ -632,17 +849,11 @@ impl LocalCommandHandler for DefaultCommandHandler {
         _cancel: pb::Cancel,
     ) -> BoxFuture<'_, Vec<pb::Frame>> {
         Box::pin(async move {
-            vec![pb::Frame {
-                freshness_token: None,
-                body: Some(pb::frame::Body::Result(pb::Result {
-                    request_id: Vec::new(),
-                    status: pb::Status::Cancelled as i32,
-                    values: Vec::new(),
-                    files: Vec::new(),
-                    items: Vec::new(),
-                    pending_request_ids: Vec::new(),
-                })),
-            }]
+            vec![error_frame(
+                Vec::new(),
+                pb::ErrorCode::Denied,
+                "No execution runtime is attached; nothing was cancelled.",
+            )]
         })
     }
 
@@ -731,7 +942,7 @@ impl OfoNodeRuntime {
             node,
             command_handler,
             pairing_handler: Arc::new(DefaultPairingHandler),
-            local_auth: Arc::new(SameUidLocalAuth),
+            local_auth: Arc::new(RestrictiveLocalAuth),
             discovery_observer: Arc::new(NoopDiscoveryObserver),
         }
     }
@@ -815,7 +1026,7 @@ impl OfoNodeRuntimeBuilder {
             .unwrap_or_else(|| Arc::new(DefaultPairingHandler));
         let local_auth = self
             .local_auth
-            .unwrap_or_else(|| Arc::new(SameUidLocalAuth));
+            .unwrap_or_else(|| Arc::new(RestrictiveLocalAuth));
         let discovery_observer = self
             .discovery_observer
             .unwrap_or_else(|| Arc::new(NoopDiscoveryObserver));

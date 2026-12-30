@@ -9,13 +9,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use data_encoding::BASE32_NOPAD;
+use data_encoding::BASE64URL_NOPAD;
 use futures_util::{SinkExt, StreamExt};
 use ofo_proto::{
     HandshakePattern, Preamble, derive_node_id, derive_sas_code, derive_sas_commit, pb,
     verify_sas_commit, wire_length_codec,
 };
-use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::{oneshot, watch};
@@ -64,78 +63,130 @@ impl std::fmt::Debug for QrPairingPayload {
     }
 }
 
+const QR_COMPACT_SCHEME: &str = "ofo";
+const QR_COMPACT_VERSION: &str = "1";
+const QR_COMPACT_PREFIX: &str = "ofo:1:";
+const QR_MAX_ADDRS: usize = 16;
+
 impl QrPairingPayload {
-    pub fn encode_json(&self) -> Zeroizing<String> {
-        let addrs: Vec<String> = self.lan_addrs.iter().map(ToString::to_string).collect();
-        let psk_b32 = Zeroizing::new(BASE32_NOPAD.encode(&*self.psk).to_lowercase());
-        let doc = json!({
-            "node_id": BASE32_NOPAD.encode(&self.node_id).to_lowercase(),
-            "static_pubkey": BASE32_NOPAD.encode(&self.static_pubkey).to_lowercase(),
-            "lan_addrs": addrs,
-            "one_time_pairing_secret": &*psk_b32,
-        });
-        Zeroizing::new(doc.to_string())
-    }
-
-    pub fn decode_json(raw: &str) -> Result<Self, TransportError> {
-        let val: Value = serde_json::from_str(raw).map_err(|e| {
-            TransportError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("Invalid QR pairing payload JSON: {e}"),
-            ))
-        })?;
-
-        let decode_32 = |field: &str| -> Result<Zeroizing<[u8; 32]>, TransportError> {
-            let s = val.get(field).and_then(Value::as_str).ok_or_else(|| {
-                TransportError::Io(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("QR payload missing `{field}`"),
-                ))
-            })?;
-            let upper = Zeroizing::new(s.trim().to_ascii_uppercase());
-            let decoded = Zeroizing::new(BASE32_NOPAD.decode(upper.as_bytes()).map_err(|e| {
-                TransportError::Io(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("Invalid Base32 in QR field `{field}`: {e}"),
-                ))
-            })?);
-            let arr: [u8; 32] = decoded.as_slice().try_into().map_err(|_| {
-                TransportError::Io(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("QR field `{field}` must decode to 32 bytes"),
-                ))
-            })?;
-            Ok(Zeroizing::new(arr))
-        };
-
-        let node_id = *decode_32("node_id")?;
-        let static_pubkey = *decode_32("static_pubkey")?;
-        let psk = decode_32("one_time_pairing_secret")?;
-
-        let (derived_id, _) = derive_node_id(&static_pubkey);
-        if blake3::Hash::from_bytes(derived_id) != blake3::Hash::from_bytes(node_id) {
-            return Err(TransportError::Io(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "QR payload static_pubkey does not match QR node_id",
-            )));
-        }
-
-        let mut lan_addrs = Vec::new();
-        if let Some(arr) = val.get("lan_addrs").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(s) = item.as_str()
-                    && let Ok(addr) = s.parse::<SocketAddr>()
-                {
-                    lan_addrs.push(addr);
+    /// Encodes the QR pairing payload as compact binary with `"ofo:<version>:<base64url>"`
+    /// format (currently `"ofo:1:<base64url>"`, Base64url without padding).
+    /// Layout: `static_pubkey(32) || psk(32) || count(1) || addrs*`.
+    /// Each addr is `4 || ipv4(4) || port_be(2)` or `6 || ipv6(16) || port_be(2)`.
+    /// `node_id` is omitted because it is deterministically derived from `static_pubkey`.
+    pub fn encode_compact(&self) -> Zeroizing<String> {
+        let count = self.lan_addrs.len().min(QR_MAX_ADDRS);
+        let mut buf = Zeroizing::new(Vec::with_capacity(32 + 32 + 1 + count * 7));
+        buf.extend_from_slice(&self.static_pubkey);
+        buf.extend_from_slice(&*self.psk);
+        buf.push(count as u8);
+        for addr in self.lan_addrs.iter().take(count) {
+            match addr {
+                SocketAddr::V4(v4) => {
+                    buf.push(4);
+                    buf.extend_from_slice(&v4.ip().octets());
+                    buf.extend_from_slice(&v4.port().to_be_bytes());
+                }
+                SocketAddr::V6(v6) => {
+                    buf.push(6);
+                    buf.extend_from_slice(&v6.ip().octets());
+                    buf.extend_from_slice(&v6.port().to_be_bytes());
                 }
             }
         }
+        let mut out = Zeroizing::new(String::with_capacity(
+            QR_COMPACT_PREFIX.len() + (buf.len() * 4).div_ceil(3),
+        ));
+        out.push_str(QR_COMPACT_PREFIX);
+        out.push_str(&BASE64URL_NOPAD.encode(&buf));
+        out
+    }
 
+    /// Decodes a compact `"ofo:<version>:<base64url>"` QR pairing payload (currently version `1`).
+    pub fn decode_compact(raw: &str) -> Result<Self, TransportError> {
+        let trimmed = raw.trim();
+        let invalid = |msg: &str| {
+            TransportError::Io(io::Error::new(io::ErrorKind::InvalidInput, msg.to_owned()))
+        };
+        let mut parts = trimmed.splitn(3, ':');
+        let (Some(scheme), Some(version), Some(encoded)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(invalid(
+                "Invalid QR pairing payload: expected `ofo:<version>:<data>` format.",
+            ));
+        };
+        if scheme != QR_COMPACT_SCHEME {
+            return Err(invalid(
+                "Invalid QR pairing payload: expected `ofo:` prefix.",
+            ));
+        }
+        if version != QR_COMPACT_VERSION {
+            return Err(invalid("Unsupported QR pairing payload version."));
+        }
+        let bytes = Zeroizing::new(BASE64URL_NOPAD.decode(encoded.as_bytes()).map_err(|e| {
+            TransportError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid Base64url in QR pairing payload: {e}"),
+            ))
+        })?);
+        if bytes.len() < 32 + 32 + 1 {
+            return Err(invalid("QR pairing payload is truncated."));
+        }
+        let static_pubkey: [u8; 32] = bytes[0..32]
+            .try_into()
+            .map_err(|_| invalid("QR static_pubkey invalid length."))?;
+        let psk_arr: [u8; 32] = bytes[32..64]
+            .try_into()
+            .map_err(|_| invalid("QR PSK invalid length."))?;
+        let count = usize::from(bytes[64]);
+        if count > QR_MAX_ADDRS {
+            return Err(invalid("QR pairing payload has too many addresses."));
+        }
+
+        let mut offset = 65usize;
+        let mut lan_addrs = Vec::with_capacity(count);
+        for _ in 0..count {
+            let Some(&family) = bytes.get(offset) else {
+                return Err(invalid("QR pairing payload address entry truncated."));
+            };
+            offset += 1;
+            match family {
+                4 => {
+                    if offset + 6 > bytes.len() {
+                        return Err(invalid("QR IPv4 address entry truncated."));
+                    }
+                    let ip: [u8; 4] = bytes[offset..offset + 4]
+                        .try_into()
+                        .map_err(|_| invalid("QR IPv4 invalid."))?;
+                    let port = u16::from_be_bytes([bytes[offset + 4], bytes[offset + 5]]);
+                    offset += 6;
+                    lan_addrs.push(SocketAddr::from((ip, port)));
+                }
+                6 => {
+                    if offset + 18 > bytes.len() {
+                        return Err(invalid("QR IPv6 address entry truncated."));
+                    }
+                    let ip: [u8; 16] = bytes[offset..offset + 16]
+                        .try_into()
+                        .map_err(|_| invalid("QR IPv6 invalid."))?;
+                    let port = u16::from_be_bytes([bytes[offset + 16], bytes[offset + 17]]);
+                    offset += 18;
+                    lan_addrs.push(SocketAddr::from((ip, port)));
+                }
+                _ => return Err(invalid("QR address family must be 4 or 6.")),
+            }
+        }
+        if offset != bytes.len() {
+            return Err(invalid("QR pairing payload has unexpected trailing bytes."));
+        }
+
+        let (node_id, _) = derive_node_id(&static_pubkey);
         Ok(Self {
             node_id,
             static_pubkey,
             lan_addrs,
-            psk,
+            psk: Zeroizing::new(psk_arr),
         })
     }
 }
@@ -357,9 +408,15 @@ impl PairingCoordinator {
         };
 
         let mut guard = self.inner.lock().expect("pairing mutex poisoned");
+        let lan_addrs = guard.lan_addrs.clone();
+        if pattern == HandshakePattern::XxPsk3 && lan_addrs.is_empty() {
+            return Err(NodeError::InvalidArgument(
+                "Cannot start QR pairing: no LAN IPv4 address found. Check that Wi-Fi or a local network is connected."
+                    .into(),
+            ));
+        }
         let window_id = guard.next_window_id;
         guard.next_window_id = guard.next_window_id.saturating_add(1);
-        let lan_addrs = guard.lan_addrs.clone();
 
         let qr_obj = psk.as_ref().map(|secret| QrPairingPayload {
             node_id: *self.node.identity().node_id(),
@@ -391,7 +448,9 @@ impl PairingCoordinator {
         } else {
             format!(" Reachable at {}.", addr_strings.join(", "))
         };
-        let qr_json = qr_obj.as_ref().map(|q| q.encode_json().as_str().to_owned());
+        let qr_json = qr_obj
+            .as_ref()
+            .map(|q| q.encode_compact().as_str().to_owned());
 
         let info = PairingSessionInfo {
             pattern: pattern_label.into(),
@@ -412,10 +471,15 @@ impl PairingCoordinator {
         let (tx, rx) = oneshot::channel();
         {
             let mut guard = self.inner.lock().expect("pairing mutex poisoned");
+            let expires_at_boottime_ms = match guard.state {
+                WindowState::Armed { expires_at_ms, .. } => expires_at_ms,
+                WindowState::Closed => self.clock.now_ms().saturating_add(PAIRING_WINDOW_TTL_MS),
+            };
             guard.pending_admin_sas = Some(PendingAdminSas {
                 info: PendingSasInfo {
                     peer_display_id: peer_display_id.to_owned(),
                     sas_code: sas_code.to_owned(),
+                    expires_at_boottime_ms,
                 },
                 tx,
             });
@@ -655,6 +719,9 @@ impl PairingCoordinator {
                 freshness_token: None,
                 body: Some(pb::frame::Body::PairingConfirm(pb::PairingConfirm {
                     accepted: local_accepted,
+                    version: local_peer_version(),
+                    platform: local_peer_platform(),
+                    listening_port: local_listening_port(&self.node),
                 })),
             }),
         )
@@ -676,27 +743,59 @@ impl PairingCoordinator {
             return Err(());
         }
 
+        let digest = *blake3::hash(&controller_node_id).as_bytes();
+        self.node
+            .audit_db()
+            .append(
+                controller_node_id,
+                "pair.short_code",
+                pb::Status::Ok as u32,
+                digest,
+                boottime_now_ms(),
+            )
+            .map_err(|_| ())?;
+
+        if controller_node_id == *self.node.identity().node_id() {
+            return Err(());
+        }
+        let paired_at = now_unix_ms();
+        let default_name = crate::display::node_id_phrase(&controller_node_id);
         // Save paired Controller with ZERO permissions (default deny-all) and clear any stale IK replay counter.
         tdb.upsert_paired_controller(&PairedControllerRecord {
             controller_node_id,
             display_id: controller_display_id.clone(),
-            name: String::new(),
+            name: default_name.clone(),
             static_pubkey: s_c,
-            paired_at_unix_ms: now_unix_ms(),
+            paired_at_unix_ms: paired_at,
             revoked: false,
+            version: peer_confirm.version.clone(),
+            platform: peer_confirm.platform.clone(),
         })
         .map_err(|_| ())?;
         tdb.reset_ik_seen_counter(&controller_node_id)
             .map_err(|_| ())?;
-
-        let digest = *blake3::hash(&controller_node_id).as_bytes();
-        let _ = self.node.audit_db().append(
-            controller_node_id,
-            "pair.short_code",
-            pb::Status::Ok as u32,
-            digest,
-            boottime_now_ms(),
-        );
+        let _ = tdb.touch_controller_last_seen(&controller_node_id, paired_at);
+        // On Dual nodes, mirror the verified peer into controller.db so a single pairing
+        // establishes bidirectional trust (still with ZERO granted permissions).
+        if let Some(cdb) = self.node.controller_db() {
+            let _ = cdb.upsert_peer(&PeerRecord {
+                node_id: controller_node_id,
+                display_id: controller_display_id.clone(),
+                name: default_name,
+                static_pubkey: s_c,
+                paired_at_unix_ms: paired_at,
+                revoked: false,
+                version: peer_confirm.version,
+                platform: peer_confirm.platform,
+            });
+            let _ = cdb.touch_peer_last_seen(&controller_node_id, paired_at);
+            record_initiator_endpoint(
+                cdb,
+                &controller_node_id,
+                remote_addr.ip(),
+                peer_confirm.listening_port,
+            );
+        }
 
         Ok(PairingOutcome {
             peer_node_id: controller_node_id,
@@ -798,6 +897,9 @@ impl PairingCoordinator {
                 freshness_token: None,
                 body: Some(pb::frame::Body::PairingConfirm(pb::PairingConfirm {
                     accepted: true,
+                    version: local_peer_version(),
+                    platform: local_peer_platform(),
+                    listening_port: local_listening_port(&self.node),
                 })),
             }),
         )
@@ -805,27 +907,59 @@ impl PairingCoordinator {
         .map_err(|_| ())?
         .map_err(|_| ())?;
 
+        let digest = *blake3::hash(&controller_node_id).as_bytes();
+        self.node
+            .audit_db()
+            .append(
+                controller_node_id,
+                "pair.qr",
+                pb::Status::Ok as u32,
+                digest,
+                boottime_now_ms(),
+            )
+            .map_err(|_| ())?;
+
+        if controller_node_id == *self.node.identity().node_id() {
+            return Err(());
+        }
+        let paired_at = now_unix_ms();
+        let default_name = crate::display::node_id_phrase(&controller_node_id);
         // Save paired Controller with ZERO permissions (default deny-all) and clear any stale IK replay counter.
         tdb.upsert_paired_controller(&PairedControllerRecord {
             controller_node_id,
             display_id: controller_display_id.clone(),
-            name: String::new(),
+            name: default_name.clone(),
             static_pubkey: s_c,
-            paired_at_unix_ms: now_unix_ms(),
+            paired_at_unix_ms: paired_at,
             revoked: false,
+            version: peer_confirm.version.clone(),
+            platform: peer_confirm.platform.clone(),
         })
         .map_err(|_| ())?;
         tdb.reset_ik_seen_counter(&controller_node_id)
             .map_err(|_| ())?;
-
-        let digest = *blake3::hash(&controller_node_id).as_bytes();
-        let _ = self.node.audit_db().append(
-            controller_node_id,
-            "pair.qr",
-            pb::Status::Ok as u32,
-            digest,
-            boottime_now_ms(),
-        );
+        let _ = tdb.touch_controller_last_seen(&controller_node_id, paired_at);
+        // On Dual nodes, mirror the verified peer into controller.db so a single pairing
+        // establishes bidirectional trust (still with ZERO granted permissions).
+        if let Some(cdb) = self.node.controller_db() {
+            let _ = cdb.upsert_peer(&PeerRecord {
+                node_id: controller_node_id,
+                display_id: controller_display_id.clone(),
+                name: default_name,
+                static_pubkey: s_c,
+                paired_at_unix_ms: paired_at,
+                revoked: false,
+                version: peer_confirm.version,
+                platform: peer_confirm.platform,
+            });
+            let _ = cdb.touch_peer_last_seen(&controller_node_id, paired_at);
+            record_initiator_endpoint(
+                cdb,
+                &controller_node_id,
+                remote_addr.ip(),
+                peer_confirm.listening_port,
+            );
+        }
 
         Ok(PairingOutcome {
             peer_node_id: controller_node_id,
@@ -848,6 +982,14 @@ impl PairingHandler for PairingCoordinator {
 
     fn pending_sas(&self) -> Option<PendingSasInfo> {
         PairingCoordinator::pending_sas(self)
+    }
+
+    fn is_pairing_open(&self) -> bool {
+        PairingCoordinator::is_pairing_open(self)
+    }
+
+    fn cancel_window(&self) {
+        self.close_window();
     }
 
     fn confirm_pending_sas(&self, approved: bool) -> Result<(), NodeError> {
@@ -876,10 +1018,21 @@ where
         ));
     };
 
+    if !crate::transport::discovery::is_local_or_private_ip(addr.ip()) {
+        return Err(TransportError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("Refusing non-local pairing address {addr}: Ofo is strictly LAN-only."),
+        )));
+    }
     let io_budget = Duration::from_millis(HANDSHAKE_TIMEOUT_MS);
     let mut stream = timeout(io_budget, TcpStream::connect(addr))
         .await
-        .map_err(|_| TransportError::HandshakeDroppedOrTimeout { addr })?
+        .map_err(|_| {
+            TransportError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("TCP connect to {addr} timed out after {HANDSHAKE_TIMEOUT_MS} ms."),
+            ))
+        })?
         .map_err(|e| classify_connect_io_error(addr, e))?;
     let _ = stream.set_nodelay(true);
 
@@ -1012,6 +1165,9 @@ where
             freshness_token: None,
             body: Some(pb::frame::Body::PairingConfirm(pb::PairingConfirm {
                 accepted: local_accepted,
+                version: local_peer_version(),
+                platform: local_peer_platform(),
+                listening_port: local_listening_port(controller_node),
             })),
         }),
     )
@@ -1033,24 +1189,53 @@ where
     }
 
     let now_boottime = boottime_now_ms();
-    cdb.upsert_peer(&PeerRecord {
-        node_id: target_node_id,
-        display_id: target_display_id.clone(),
-        name: peer_name.to_owned(),
-        static_pubkey: s_t,
-        paired_at_unix_ms: now_unix_ms(),
-        revoked: false,
-    })?;
-    cdb.record_authenticated_endpoint(&target_node_id, &addr.to_string(), now_boottime)?;
-
     let digest = *blake3::hash(&target_node_id).as_bytes();
-    let _ = controller_node.audit_db().append(
+    controller_node.audit_db().append(
         target_node_id,
         "pair.short_code",
         pb::Status::Ok as u32,
         digest,
         now_boottime,
-    );
+    )?;
+    let paired_at = now_unix_ms();
+    let stored_name = if peer_name.trim().is_empty() {
+        crate::display::node_id_phrase(&target_node_id)
+    } else {
+        peer_name.trim().to_owned()
+    };
+    if target_node_id == *controller_node.identity().node_id() {
+        return Err(TransportError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Cannot pair a node with itself.",
+        )));
+    }
+    cdb.upsert_peer(&PeerRecord {
+        node_id: target_node_id,
+        display_id: target_display_id.clone(),
+        name: stored_name.clone(),
+        static_pubkey: s_t,
+        paired_at_unix_ms: paired_at,
+        revoked: false,
+        version: peer_confirm.version.clone(),
+        platform: peer_confirm.platform.clone(),
+    })?;
+    cdb.record_authenticated_endpoint(&target_node_id, &addr.to_string(), now_boottime)?;
+    let _ = cdb.touch_peer_last_seen(&target_node_id, paired_at);
+    // On Dual nodes, mirror the verified peer into target.db with ZERO grants.
+    if let Some(tdb) = controller_node.target_db() {
+        let _ = tdb.upsert_paired_controller(&PairedControllerRecord {
+            controller_node_id: target_node_id,
+            display_id: target_display_id.clone(),
+            name: stored_name,
+            static_pubkey: s_t,
+            paired_at_unix_ms: paired_at,
+            revoked: false,
+            version: peer_confirm.version,
+            platform: peer_confirm.platform,
+        });
+        let _ = tdb.reset_ik_seen_counter(&target_node_id);
+        let _ = tdb.touch_controller_last_seen(&target_node_id, paired_at);
+    }
 
     Ok(PairingOutcome {
         peer_node_id: target_node_id,
@@ -1087,20 +1272,76 @@ pub async fn pair_with_qr(
         )));
     }
 
-    let addr = override_addr
-        .or_else(|| qr.lan_addrs.first().copied())
-        .ok_or_else(|| {
-            TransportError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "QR payload has no LAN address and no explicit IP:PORT was supplied.",
-            ))
-        })?;
+    let candidates: Vec<SocketAddr> = match override_addr {
+        Some(a) => vec![a],
+        None => qr.lan_addrs.clone(),
+    };
+    if candidates.is_empty() {
+        return Err(TransportError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "QR payload has no LAN address and no explicit IP:PORT was supplied.",
+        )));
+    }
+    for cand in &candidates {
+        if !crate::transport::discovery::is_local_or_private_ip(cand.ip()) {
+            return Err(TransportError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("Refusing non-local pairing address {cand}: Ofo is strictly LAN-only."),
+            )));
+        }
+    }
 
     let io_budget = Duration::from_millis(HANDSHAKE_TIMEOUT_MS);
-    let mut stream = timeout(io_budget, TcpStream::connect(addr))
-        .await
-        .map_err(|_| TransportError::HandshakeDroppedOrTimeout { addr })?
-        .map_err(|e| classify_connect_io_error(addr, e))?;
+    // Use a shorter per-address connect timeout when trying multiple QR addresses so an
+    // unreachable secondary interface (e.g. cellular/bridge) does not stall pairing for 5 s.
+    let connect_budget = if candidates.len() > 1 {
+        Duration::from_millis(2_000)
+    } else {
+        io_budget
+    };
+    let total = candidates.len();
+    let mut connected: Option<(SocketAddr, TcpStream)> = None;
+    let mut last_err: Option<TransportError> = None;
+    for (idx, cand) in candidates.into_iter().enumerate() {
+        eprintln!(
+            "ofo pairing: attempt {}/{total} connecting to {cand}",
+            idx + 1
+        );
+        match timeout(connect_budget, TcpStream::connect(cand)).await {
+            Ok(Ok(s)) => {
+                eprintln!("ofo pairing: connected to {cand}");
+                connected = Some((cand, s));
+                break;
+            }
+            Ok(Err(e)) => {
+                let err = classify_connect_io_error(cand, e);
+                eprintln!(
+                    "ofo pairing: attempt {}/{total} to {cand} failed: {err}",
+                    idx + 1
+                );
+                last_err = Some(err);
+            }
+            Err(_) => {
+                let ms = connect_budget.as_millis();
+                eprintln!(
+                    "ofo pairing: attempt {}/{total} to {cand} timed out after {ms} ms",
+                    idx + 1
+                );
+                last_err = Some(TransportError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("TCP connect to {cand} timed out after {ms} ms."),
+                )));
+            }
+        }
+    }
+    let (addr, mut stream) = connected.ok_or_else(|| {
+        last_err.unwrap_or_else(|| {
+            TransportError::Io(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "No reachable LAN address in QR payload.",
+            ))
+        })
+    })?;
     let _ = stream.set_nodelay(true);
 
     // Strictly `XxPsk3` — never downgrade to `Xx`.
@@ -1180,6 +1421,9 @@ pub async fn pair_with_qr(
             freshness_token: None,
             body: Some(pb::frame::Body::PairingConfirm(pb::PairingConfirm {
                 accepted: true,
+                version: local_peer_version(),
+                platform: local_peer_platform(),
+                listening_port: local_listening_port(controller_node),
             })),
         }),
     )
@@ -1198,24 +1442,53 @@ pub async fn pair_with_qr(
     }
 
     let now_boottime = boottime_now_ms();
-    cdb.upsert_peer(&PeerRecord {
-        node_id: qr.node_id,
-        display_id: target_display_id.clone(),
-        name: peer_name.to_owned(),
-        static_pubkey: qr.static_pubkey,
-        paired_at_unix_ms: now_unix_ms(),
-        revoked: false,
-    })?;
-    cdb.record_authenticated_endpoint(&qr.node_id, &addr.to_string(), now_boottime)?;
-
     let digest = *blake3::hash(&qr.node_id).as_bytes();
-    let _ = controller_node.audit_db().append(
+    controller_node.audit_db().append(
         qr.node_id,
         "pair.qr",
         pb::Status::Ok as u32,
         digest,
         now_boottime,
-    );
+    )?;
+    let paired_at = now_unix_ms();
+    if qr.node_id == *controller_node.identity().node_id() {
+        return Err(TransportError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Cannot pair a node with itself.",
+        )));
+    }
+    let stored_name = if peer_name.trim().is_empty() {
+        crate::display::node_id_phrase(&qr.node_id)
+    } else {
+        peer_name.trim().to_owned()
+    };
+    cdb.upsert_peer(&PeerRecord {
+        node_id: qr.node_id,
+        display_id: target_display_id.clone(),
+        name: stored_name.clone(),
+        static_pubkey: qr.static_pubkey,
+        paired_at_unix_ms: paired_at,
+        revoked: false,
+        version: peer_confirm.version.clone(),
+        platform: peer_confirm.platform.clone(),
+    })?;
+    cdb.record_authenticated_endpoint(&qr.node_id, &addr.to_string(), now_boottime)?;
+    let _ = cdb.touch_peer_last_seen(&qr.node_id, paired_at);
+    // On Dual nodes, mirror the verified peer into target.db with ZERO grants.
+    if let Some(tdb) = controller_node.target_db() {
+        let _ = tdb.upsert_paired_controller(&PairedControllerRecord {
+            controller_node_id: qr.node_id,
+            display_id: target_display_id.clone(),
+            name: stored_name,
+            static_pubkey: qr.static_pubkey,
+            paired_at_unix_ms: paired_at,
+            revoked: false,
+            version: peer_confirm.version,
+            platform: peer_confirm.platform,
+        });
+        let _ = tdb.reset_ik_seen_counter(&qr.node_id);
+        let _ = tdb.touch_controller_last_seen(&qr.node_id, paired_at);
+    }
 
     Ok(PairingOutcome {
         peer_node_id: qr.node_id,
@@ -1223,6 +1496,44 @@ pub async fn pair_with_qr(
         peer_static_pubkey: qr.static_pubkey,
         remote_addr: addr,
     })
+}
+
+fn local_peer_version() -> String {
+    "0.1.0".to_owned()
+}
+
+fn local_peer_platform() -> String {
+    std::env::consts::OS.to_owned()
+}
+
+fn local_listening_port(node: &OfoNode) -> u32 {
+    if !node.mode().has_target() {
+        return 0;
+    }
+    super::config::PersistedTransportConfig::load(node.data_dir())
+        .ok()
+        .flatten()
+        .map(|c| u32::from(c.port))
+        .unwrap_or(u32::from(ofo_proto::DEFAULT_TCP_PORT))
+}
+
+fn record_initiator_endpoint(
+    cdb: &crate::db::ControllerDb,
+    peer_node_id: &[u8; 32],
+    remote_ip: std::net::IpAddr,
+    listening_port: u32,
+) {
+    if listening_port == 0 {
+        return;
+    }
+    if let Ok(port) = u16::try_from(listening_port) {
+        let endpoint = SocketAddr::new(remote_ip, port);
+        let _ = cdb.record_authenticated_endpoint(
+            peer_node_id,
+            &endpoint.to_string(),
+            boottime_now_ms(),
+        );
+    }
 }
 
 fn now_unix_ms() -> u64 {

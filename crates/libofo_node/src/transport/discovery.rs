@@ -97,10 +97,11 @@ pub fn resolve_advertisable_lan_addrs(bound_addr: SocketAddr) -> Vec<SocketAddr>
     });
     if !non_loopback.is_empty() {
         non_loopback
-    } else if !loopback.is_empty() {
-        loopback
     } else {
-        vec![bound_addr]
+        // Never silently advertise 127.0.0.1 when bound to 0.0.0.0 — callers must fail closed
+        // instead of emitting an unusable loopback QR code.
+        let _ = loopback;
+        Vec::new()
     }
 }
 
@@ -489,6 +490,34 @@ impl NegativeEndpointCache {
     }
 }
 
+/// Service names one advertised address may hold in the warm cache.
+pub const MAX_WARM_SERVICES_PER_IP: usize = 4;
+
+/// Makes room for a new service name so one address cannot crowd out the rest.
+fn make_room(map: &mut HashMap<String, Vec<DiscoveredEndpoint>>, key: &str, ip: IpAddr) {
+    if map.contains_key(key) {
+        return;
+    }
+    let mut held: HashMap<IpAddr, Vec<&String>> = HashMap::new();
+    for (name, list) in map.iter() {
+        if let Some(first) = list.first() {
+            held.entry(first.addr.ip()).or_default().push(name);
+        }
+    }
+    let victim = match held.get(&ip) {
+        Some(names) if names.len() >= MAX_WARM_SERVICES_PER_IP => names.first(),
+        _ if map.len() >= MAX_WARM_DISCOVERY_SERVICES => held
+            .values()
+            .max_by_key(|names| names.len())
+            .and_then(|names| names.first()),
+        _ => None,
+    }
+    .map(|name| (*name).clone());
+    if let Some(name) = victim {
+        map.remove(&name);
+    }
+}
+
 /// Thread-safe cache of active warm mDNS candidates learned via [`MdnsBrowser`] or test injection.
 #[derive(Debug, Default)]
 pub struct WarmDiscoveryCache {
@@ -521,12 +550,7 @@ impl WarmDiscoveryCache {
         }
         let key = Self::key_for_label(&endpoint.ephemeral_label);
         let mut map = self.by_fullname.lock().expect("warm cache mutex poisoned");
-        if map.len() >= MAX_WARM_DISCOVERY_SERVICES
-            && !map.contains_key(&key)
-            && let Some(evict) = map.keys().next().cloned()
-        {
-            map.remove(&evict);
-        }
+        make_room(&mut map, &key, endpoint.addr.ip());
         let list = map.entry(key).or_default();
         if let Some(existing) = list.iter_mut().find(|e| e.addr == endpoint.addr) {
             *existing = endpoint;
@@ -542,12 +566,7 @@ impl WarmDiscoveryCache {
         if endpoints.is_empty() {
             map.remove(&key);
         } else {
-            if map.len() >= MAX_WARM_DISCOVERY_SERVICES
-                && !map.contains_key(&key)
-                && let Some(evict) = map.keys().next().cloned()
-            {
-                map.remove(&evict);
-            }
+            make_room(&mut map, &key, endpoints[0].addr.ip());
             map.insert(key, endpoints);
         }
     }

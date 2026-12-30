@@ -1,18 +1,20 @@
 //! Process-tree executor using `systemd --user` transient scopes with `rustix` `setpgid` fallback.
 
-use std::ffi::OsString;
-use std::io::Read;
-use std::os::fd::OwnedFd;
 use std::process::Stdio;
 use std::time::Duration;
 
 use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::watch;
 
 use crate::stores::random_16;
 
 const MAX_CAPTURED_BYTES: usize = 64 * 1024;
+#[cfg(target_os = "linux")]
+const SYSTEMD_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+const SYSTEMD_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessBackend {
@@ -137,10 +139,39 @@ impl ProcessExecutor {
         }
     }
 
-    fn effective_backend(&self) -> ProcessBackend {
+    /// Async probe for whether `systemd --user` is active, bounded by [`SYSTEMD_PROBE_TIMEOUT`].
+    async fn is_systemd_user_available_async() -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            if std::env::var_os("XDG_RUNTIME_DIR").is_none()
+                && std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none()
+            {
+                return false;
+            }
+            let fut = Command::new("systemctl")
+                .args(["--user", "is-system-running"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .output();
+            let Ok(Ok(output)) = tokio::time::timeout(SYSTEMD_PROBE_TIMEOUT, fut).await else {
+                return false;
+            };
+            let state = String::from_utf8_lossy(&output.stdout);
+            let trimmed = state.trim();
+            output.status.success() || trimmed == "running" || trimmed == "degraded"
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    async fn effective_backend_async(&self) -> ProcessBackend {
         match self.backend {
             ProcessBackend::Auto => {
-                if Self::is_systemd_user_available() {
+                if Self::is_systemd_user_available_async().await {
                     ProcessBackend::SystemdScope
                 } else {
                     ProcessBackend::ProcessGroupFallback
@@ -158,7 +189,7 @@ impl ProcessExecutor {
         interruptible: bool,
         mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<ProcessOutcome, ProcessError> {
-        let backend = self.effective_backend();
+        let backend = self.effective_backend_async().await;
         match backend {
             ProcessBackend::SystemdScope => {
                 self.run_systemd_scope(spec, timeout, interruptible, &mut cancel_rx)
@@ -179,6 +210,14 @@ impl ProcessExecutor {
         grace: Duration,
         mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<ProcessOutcome, ProcessError> {
+        if *cancel_rx.borrow() {
+            return Ok(ProcessOutcome {
+                status: ProcessStatus::Cancelled,
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
+
         let mut cmd = build_base_command(spec);
         #[cfg(unix)]
         configure_new_pgid(&mut cmd);
@@ -192,27 +231,40 @@ impl ProcessExecutor {
         })?;
 
         let raw_pid = child.id();
-        let stdout_task = spawn_fd_reader(child.stdout.take().and_then(|s| s.into_owned_fd().ok()));
-        let stderr_task = spawn_fd_reader(child.stderr.take().and_then(|s| s.into_owned_fd().ok()));
+        let stdout_task = spawn_pipe_reader(child.stdout.take());
+        let stderr_task = spawn_pipe_reader(child.stderr.take());
 
-        let status = tokio::select! {
+        let (status, left_running) = tokio::select! {
             wait_res = child.wait() => {
                 let exit = wait_res?;
-                ProcessStatus::Exited(exit.code().unwrap_or(-1))
+                (ProcessStatus::Exited(exit.code().unwrap_or(-1)), false)
             }
             _ = tokio::time::sleep(grace) => {
                 // Process stayed alive past initial launch grace period; leave running.
                 drop(child);
-                ProcessStatus::Exited(0)
+                (ProcessStatus::Exited(0), true)
             }
             _ = wait_for_cancel(&mut cancel_rx) => {
                 reap_pgid(raw_pid, &mut child).await;
-                ProcessStatus::Cancelled
+                (ProcessStatus::Cancelled, false)
             }
         };
 
-        let stdout = finish_reader(stdout_task).await;
-        let stderr = finish_reader(stderr_task).await;
+        let (stdout, stderr) = if left_running {
+            // Do not wait for EOF on stdio kept open by a detached GUI app.
+            if let Some(t) = stdout_task {
+                t.abort();
+            }
+            if let Some(t) = stderr_task {
+                t.abort();
+            }
+            (String::new(), String::new())
+        } else {
+            (
+                finish_reader(stdout_task).await,
+                finish_reader(stderr_task).await,
+            )
+        };
         Ok(ProcessOutcome {
             status,
             stdout,
@@ -229,7 +281,10 @@ impl ProcessExecutor {
     ) -> Result<ProcessOutcome, ProcessError> {
         let suffix = random_16()
             .map(|b| b.iter().map(|x| format!("{x:02x}")).collect::<String>())
-            .unwrap_or_else(|_| "0".into());
+            .map_err(|_| ProcessError::Spawn {
+                program: "systemd-run".into(),
+                source: std::io::Error::other("OS CSPRNG unavailable for scope unit name"),
+            })?;
         let unit_name = format!("ofo-action-{suffix}.scope");
 
         let mut cmd = Command::new("systemd-run");
@@ -240,13 +295,16 @@ impl ProcessExecutor {
             .arg("--quiet");
 
         if let Some(dbus) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS") {
-            let mut kv = OsString::from("--setenv=DBUS_SESSION_BUS_ADDRESS=");
-            kv.push(&dbus);
-            cmd.arg(kv);
             cmd.env("DBUS_SESSION_BUS_ADDRESS", dbus);
         }
         if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
             cmd.env("XDG_RUNTIME_DIR", xdg);
+        }
+        if let Some(display) = std::env::var_os("DISPLAY") {
+            cmd.env("DISPLAY", display);
+        }
+        if let Some(wayland) = std::env::var_os("WAYLAND_DISPLAY") {
+            cmd.env("WAYLAND_DISPLAY", wayland);
         }
         for (k, v) in &spec.env {
             cmd.arg(format!("--setenv={k}={v}"));
@@ -265,8 +323,8 @@ impl ProcessExecutor {
             source,
         })?;
         let raw_pid = child.id();
-        let stdout_task = spawn_fd_reader(child.stdout.take().and_then(|s| s.into_owned_fd().ok()));
-        let stderr_task = spawn_fd_reader(child.stderr.take().and_then(|s| s.into_owned_fd().ok()));
+        let stdout_task = spawn_pipe_reader(child.stdout.take());
+        let stderr_task = spawn_pipe_reader(child.stderr.take());
 
         let status = if !interruptible {
             let exit = child.wait().await?;
@@ -319,8 +377,8 @@ impl ProcessExecutor {
             source,
         })?;
         let raw_pid = child.id();
-        let stdout_task = spawn_fd_reader(child.stdout.take().and_then(|s| s.into_owned_fd().ok()));
-        let stderr_task = spawn_fd_reader(child.stderr.take().and_then(|s| s.into_owned_fd().ok()));
+        let stdout_task = spawn_pipe_reader(child.stdout.take());
+        let stderr_task = spawn_pipe_reader(child.stderr.take());
 
         let status = if !interruptible {
             let exit = child.wait().await?;
@@ -392,20 +450,28 @@ async fn reap_systemd_scope(
     raw_pid: Option<u32>,
     child: &mut tokio::process::Child,
 ) {
-    let _ = Command::new("systemctl")
-        .args(["--user", "kill", "--signal=SIGKILL", unit_name])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await;
-    let _ = Command::new("systemctl")
-        .args(["--user", "stop", unit_name])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await;
+    let _ = tokio::time::timeout(
+        SYSTEMD_REAP_TIMEOUT,
+        Command::new("systemctl")
+            .args(["--user", "kill", "--signal=SIGKILL", unit_name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await;
+    let _ = tokio::time::timeout(
+        SYSTEMD_REAP_TIMEOUT,
+        Command::new("systemctl")
+            .args(["--user", "stop", unit_name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await;
     reap_pgid(raw_pid, child).await;
 }
 
@@ -424,7 +490,7 @@ async fn reap_pgid(raw_pid: Option<u32>, child: &mut tokio::process::Child) {
             {
                 let _ = kill_process_group(pgid, Signal::KILL);
             } else {
-                // Ensure any backgrounded descendants in the pgid are also killed after leader exited.
+                // Best-effort cleanup for any backgrounded descendants that outlived the leader.
                 let _ = kill_process_group(pgid, Signal::KILL);
                 return;
             }
@@ -434,14 +500,16 @@ async fn reap_pgid(raw_pid: Option<u32>, child: &mut tokio::process::Child) {
     let _ = child.wait().await;
 }
 
-fn spawn_fd_reader(fd: Option<OwnedFd>) -> Option<tokio::task::JoinHandle<String>> {
-    let fd = fd?;
-    Some(tokio::task::spawn_blocking(move || {
-        let mut file = std::fs::File::from(fd);
+fn spawn_pipe_reader<R>(stream: Option<R>) -> Option<tokio::task::JoinHandle<String>>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    let mut stream = stream?;
+    Some(tokio::spawn(async move {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         while buf.len() < MAX_CAPTURED_BYTES {
-            match file.read(&mut chunk) {
+            match stream.read(&mut chunk).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     let take = n.min(MAX_CAPTURED_BYTES - buf.len());
@@ -454,9 +522,17 @@ fn spawn_fd_reader(fd: Option<OwnedFd>) -> Option<tokio::task::JoinHandle<String
 }
 
 async fn finish_reader(handle: Option<tokio::task::JoinHandle<String>>) -> String {
-    match handle {
-        Some(h) => h.await.unwrap_or_default(),
-        None => String::new(),
+    let Some(mut h) = handle else {
+        return String::new();
+    };
+    match tokio::time::timeout(PIPE_DRAIN_TIMEOUT, &mut h).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(_)) => String::new(),
+        Err(_) => {
+            // Detached descendant kept stdout/stderr open; abort async reader so we don't hang.
+            h.abort();
+            String::new()
+        }
     }
 }
 
@@ -472,13 +548,20 @@ mod tests {
                 return false;
             };
             if rustix::process::test_kill_process(p).is_ok() {
-                // Also verify it is not a zombie ('Z') in /proc/<pid>/stat
-                let stat_path = format!("/proc/{pid}/stat");
-                if let Ok(stat) = std::fs::read_to_string(&stat_path)
-                    && let Some(after_comm) = stat.rsplit_once(')')
-                    && after_comm.1.trim_start().starts_with('Z')
+                // On Linux, also verify the process is not a zombie ('Z') or gone (ENOENT / ESRCH).
+                #[cfg(target_os = "linux")]
                 {
-                    return false;
+                    let stat_path = format!("/proc/{pid}/stat");
+                    match std::fs::read_to_string(&stat_path) {
+                        Ok(stat) => {
+                            if let Some(after_comm) = stat.rsplit_once(')')
+                                && after_comm.1.trim_start().starts_with('Z')
+                            {
+                                return false;
+                            }
+                        }
+                        Err(_) => return false,
+                    }
                 }
                 return true;
             }
@@ -512,6 +595,7 @@ mod tests {
         });
 
         // Wait for both parent shell and grandchild sleep PIDs to be written.
+        // Each `echo` emits its line in a single write; 2s polling accommodates loaded CI hosts.
         let mut pids = Vec::new();
         for _ in 0..100 {
             if let Ok(text) = std::fs::read_to_string(&pid_file) {
@@ -535,18 +619,23 @@ mod tests {
         assert_eq!(outcome.status, ProcessStatus::Cancelled);
 
         // Give OS a tiny moment if needed and verify entire tree is reaped.
-        for _ in 0..20 {
-            if !is_pid_alive(pids[0]) && !is_pid_alive(pids[1]) {
+        // Track each PID monotonically so a reused PID later cannot cause a false positive.
+        let mut shell_alive = true;
+        let mut child_alive = true;
+        for _ in 0..100 {
+            if shell_alive {
+                shell_alive = is_pid_alive(pids[0]);
+            }
+            if child_alive {
+                child_alive = is_pid_alive(pids[1]);
+            }
+            if !shell_alive && !child_alive {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(!is_pid_alive(pids[0]), "shell PID {} still alive", pids[0]);
-        assert!(
-            !is_pid_alive(pids[1]),
-            "grandchild sleep PID {} still alive",
-            pids[1]
-        );
+        assert!(!shell_alive, "shell PID {} still alive", pids[0]);
+        assert!(!child_alive, "grandchild sleep PID {} still alive", pids[1]);
     }
 
     #[tokio::test]
@@ -574,14 +663,28 @@ mod tests {
             .filter_map(|l| l.trim().parse::<i32>().ok())
             .collect();
         assert_eq!(pids.len(), 2);
-        for _ in 0..20 {
-            if !is_pid_alive(pids[0]) && !is_pid_alive(pids[1]) {
+        // Track each PID monotonically so a reused PID later cannot cause a false positive.
+        let mut shell_alive = true;
+        let mut child_alive = true;
+        for _ in 0..100 {
+            if shell_alive {
+                shell_alive = is_pid_alive(pids[0]);
+            }
+            if child_alive {
+                child_alive = is_pid_alive(pids[1]);
+            }
+            if !shell_alive && !child_alive {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(!is_pid_alive(pids[0]));
-        assert!(!is_pid_alive(pids[1]));
+        assert!(!shell_alive, "shell PID {} still alive", pids[0]);
+        assert!(
+            !child_alive,
+            "grandchild sleep PID {} still alive (stat: {:?})",
+            pids[1],
+            std::fs::read_to_string(format!("/proc/{}/stat", pids[1])).ok()
+        );
     }
 
     #[tokio::test]

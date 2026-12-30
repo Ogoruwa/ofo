@@ -22,6 +22,8 @@ message Frame {
     TokenRefresh token_refresh = 22;  // reply is a Frame carrying freshness_token
     Ping ping = 23;
     Pong pong = 24;
+    PolicyQueryRequest policy_query_request = 25;
+    PolicyQueryResponse policy_query_response = 26;
     SasCommit sas_commit = 30;
     SasRevealTarget sas_reveal_target = 31;
     SasRevealController sas_reveal_controller = 32;
@@ -40,6 +42,16 @@ message CapabilityListRequest {}
 
 // manifest_hash covers the exact serialized bytes of this message as sent.
 message CapabilityList { repeated Capability capabilities = 1; }
+
+message PolicyQueryRequest {}
+
+message PolicyGrantEntry {
+  string capability = 1;
+  string grant = 2;
+}
+
+// Target -> Controller only: returns ONLY the authenticated caller's own grants.
+message PolicyQueryResponse { repeated PolicyGrantEntry grants = 1; }
 
 message Capability {
   string id = 1;
@@ -191,6 +203,7 @@ enum ErrorCode {
   ERROR_CODE_BAD_OTP = 8;
   ERROR_CODE_LOCKED_OUT = 9;
   ERROR_CODE_KILLED = 10;      // remote control is blocked
+  ERROR_CODE_NEEDS_UNLOCK = 11; // fresh local unlock required
 }
 
 message Error { bytes request_id = 1; ErrorCode code = 2; string message = 3; }
@@ -208,4 +221,9 @@ message Pong {}
 message SasCommit { bytes commit = 1; }                    // 32 bytes
 message SasRevealTarget { bytes nonce = 1; }               // r_T, 32 bytes
 message SasRevealController { bytes nonce = 1; }           // r_C, 32 bytes
-message PairingConfirm { bool accepted = 1; }              // both send; save trust only if both true
+message PairingConfirm {
+  bool accepted = 1;
+  string version = 2;
+  string platform = 3;
+  uint32 listening_port = 4; // 0 if controller-only; Target TCP port if Target/Dual
+} // both send; save trust only if both true

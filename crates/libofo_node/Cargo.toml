@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+voice = ["dep:ofo-controller", "dep:ofo-voice"]
+voice-sherpa = ["voice", "ofo-voice/sherpa-onnx"]
+
 [dependencies]
 blake3.workspace = true
 bytes.workspace = true
@@ -13,7 +18,9 @@ getrandom.workspace = true
 if-addrs.workspace = true
 mdns-sd.workspace = true
 ofo-catalog = { path = "../ofo-catalog" }
+ofo-controller = { path = "../ofo-controller", optional = true }
 ofo-proto = { path = "../ofo-proto" }
+ofo-voice = { path = "../ofo-voice", optional = true }
 rusqlite.workspace = true
 rustix.workspace = true
 serde_json.workspace = true
@@ -22,6 +29,9 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "sync", "time", "io-util", "macros"] }
 tokio-util.workspace = true
 zeroize.workspace = true
+
+[target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies]
+mach2 = "0.6"
 
 [dev-dependencies]
 ofo-target = { path = "../ofo-target" }

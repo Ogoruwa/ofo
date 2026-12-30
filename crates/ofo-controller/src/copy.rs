@@ -349,3 +349,69 @@ pub fn human_action_noun(cap: CapabilityId, args: &[OwnedArg]) -> String {
         CapabilityId::SessionLock => "lock screen".to_owned(),
     }
 }
+
+/// Returns a short, plain-English past-tense verb phrase describing a completed Capability
+/// without repeating the Target's name, ID, or identifier (the Command receipt's Target label
+/// already supplies it).
+pub fn human_action_done(cap: CapabilityId, args: &[OwnedArg]) -> String {
+    match cap {
+        CapabilityId::AppClose => match find_str_arg(args, "app_id") {
+            Some(app) => format!("closed {app}"),
+            None => "closed application".to_owned(),
+        },
+        CapabilityId::AppLaunch => match find_str_arg(args, "app_id") {
+            Some(app) => format!("opened {app}"),
+            None => "opened application".to_owned(),
+        },
+        CapabilityId::AppList => "listed apps".to_owned(),
+        CapabilityId::AudioMute => {
+            if find_bool_arg(args, "muted") == Some(false) {
+                "unmuted audio".to_owned()
+            } else {
+                "muted audio".to_owned()
+            }
+        }
+        CapabilityId::AudioVolumeSet => match find_int_arg(args, "percent") {
+            Some(p) => format!("set volume to {p}%"),
+            None => "updated volume".to_owned(),
+        },
+        CapabilityId::AudioVolumeStep => match find_int_arg(args, "delta") {
+            Some(d) if d >= 0 => "raised volume".to_owned(),
+            Some(_) => "lowered volume".to_owned(),
+            None => "adjusted volume".to_owned(),
+        },
+        CapabilityId::ControlKill => "stopped remote control".to_owned(),
+        CapabilityId::DeviceBattery => "checked battery".to_owned(),
+        CapabilityId::DeviceRing => "rang device".to_owned(),
+        CapabilityId::DeviceStatus => "checked device status".to_owned(),
+        CapabilityId::DisplayBrightnessSet => match find_int_arg(args, "percent") {
+            Some(p) => format!("set brightness to {p}%"),
+            None => "updated brightness".to_owned(),
+        },
+        CapabilityId::FilesDelete => "deleted file".to_owned(),
+        CapabilityId::FilesSearch => match find_str_arg(args, "query") {
+            Some(q) => format!("searched files for {q}"),
+            None => "searched files".to_owned(),
+        },
+        CapabilityId::FilesTrash => "moved file to trash".to_owned(),
+        CapabilityId::MediaNext => "skipped to next track".to_owned(),
+        CapabilityId::MediaPause => "paused playback".to_owned(),
+        CapabilityId::MediaPrevious => "returned to previous track".to_owned(),
+        CapabilityId::MediaResume => "resumed playback".to_owned(),
+        CapabilityId::NetCheck => "checked network".to_owned(),
+        CapabilityId::NotifyShow => "sent notification".to_owned(),
+        CapabilityId::PkgInstall => match find_str_arg(args, "package_id") {
+            Some(pkg) => format!("installed package {pkg}"),
+            None => "installed package".to_owned(),
+        },
+        CapabilityId::PowerRestart => "restarted device".to_owned(),
+        CapabilityId::PowerShutdown => "shut down device".to_owned(),
+        CapabilityId::PowerSuspend => "suspended device".to_owned(),
+        CapabilityId::ServiceRestart => match find_str_arg(args, "service_id") {
+            Some(svc) => format!("restarted service {svc}"),
+            None => "restarted service".to_owned(),
+        },
+        CapabilityId::ServiceStatus => "checked service status".to_owned(),
+        CapabilityId::SessionLock => "locked screen".to_owned(),
+    }
+}

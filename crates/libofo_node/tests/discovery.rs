@@ -42,6 +42,8 @@ fn pair_nodes(controller: &OfoNode, target: &OfoNode) {
             static_pubkey: *t_id.public_key(),
             paired_at_unix_ms: 1_798_156_800_000,
             revoked: false,
+            version: String::new(),
+            platform: String::new(),
         })
         .unwrap();
 
@@ -55,6 +57,8 @@ fn pair_nodes(controller: &OfoNode, target: &OfoNode) {
             static_pubkey: *c_id.public_key(),
             paired_at_unix_ms: 1_798_156_800_000,
             revoked: false,
+            version: String::new(),
+            platform: String::new(),
         })
         .unwrap();
 }
@@ -466,6 +470,7 @@ async fn admin_visibility_toggle_updates_advertiser_and_status() {
     let rt: Arc<dyn libofo_node::NodeRuntime> = Arc::new(
         OfoNodeRuntime::builder(Arc::clone(&node))
             .with_discovery_observer(observer)
+            .with_local_auth(Arc::new(libofo_node::SameUidLocalAuth))
             .build(),
     );
 

@@ -14,7 +14,7 @@ use crate::policy::{
 };
 use crate::stores::{
     ConfirmationError, ConfirmationStore, DedupState, DedupStore, FileRefStore,
-    FreshnessTokenStore, PendingStep,
+    FreshnessTokenStore, PendingConfirmation, PendingStep,
 };
 
 const TIER01_MAX_CONCURRENT: usize = 10;
@@ -59,6 +59,12 @@ impl Drop for ActiveActionGuard<'_> {
     }
 }
 
+/// Wrong codes allowed per challenge, on top of the verifier's own lockout.
+pub const MAX_OTP_ATTEMPTS_PER_CHALLENGE: u8 = 3;
+
+/// Challenges kept after a wrong code, with the number of failures so far.
+type RetryMap = HashMap<(NodeId, [u8; 16]), (PendingConfirmation, u8)>;
+
 /// Core Target execution engine enforcing policy, freshness, confirmations, dedup, and concurrency pools.
 pub struct TargetEngine {
     node_id: NodeId,
@@ -68,6 +74,7 @@ pub struct TargetEngine {
     adapters: Arc<AdapterRegistry>,
     file_refs: Mutex<FileRefStore>,
     confirmations: Mutex<ConfirmationStore>,
+    otp_retries: Mutex<RetryMap>,
     freshness_tokens: Mutex<FreshnessTokenStore>,
     dedup: Mutex<DedupStore>,
     tier01_semaphore: Arc<Semaphore>,
@@ -85,6 +92,7 @@ impl TargetEngine {
             adapters: Arc::new(adapters),
             file_refs: Mutex::new(FileRefStore::new()),
             confirmations: Mutex::new(ConfirmationStore::new()),
+            otp_retries: Mutex::new(HashMap::new()),
             freshness_tokens: Mutex::new(FreshnessTokenStore::new()),
             dedup: Mutex::new(DedupStore::new()),
             tier01_semaphore: Arc::new(Semaphore::new(TIER01_MAX_CONCURRENT)),
@@ -421,8 +429,10 @@ impl TargetEngine {
     pub async fn handle_confirmation_reply(
         &self,
         controller_node_id: NodeId,
-        reply: pb::ConfirmationReply,
+        mut reply: pb::ConfirmationReply,
     ) -> TargetResponse {
+        // Wrap the OTP in Zeroizing so all verification early-returns wipe the Ofo-owned copy.
+        let reply_otp = zeroize::Zeroizing::new(reply.otp.take());
         let Ok(challenge_arr) = <[u8; 16]>::try_from(reply.challenge_id.as_slice()) else {
             return TargetResponse::Error(make_error(
                 Vec::new(),
@@ -432,26 +442,39 @@ impl TargetEngine {
         };
 
         let now_ms = self.clock.now_ms();
-        let pending = match self
-            .confirmations
-            .lock()
-            .expect("confirmations mutex poisoned")
-            .take(&controller_node_id, &challenge_arr, now_ms)
-        {
-            Ok(p) => p,
-            Err(ConfirmationError::Expired) | Err(ConfirmationError::NotFound) => {
-                return TargetResponse::Error(make_error(
-                    Vec::new(),
-                    pb::ErrorCode::ChallengeExpired,
-                    "Confirmation request expired or was already used.",
-                ));
-            }
-            Err(_) => {
-                return TargetResponse::Error(make_error(
-                    Vec::new(),
-                    pb::ErrorCode::Denied,
-                    "Confirmation request could not be processed.",
-                ));
+        let retried = {
+            let mut retries = self.otp_retries.lock().expect("otp retries mutex poisoned");
+            // The original expiry still applies: a retry never extends a challenge.
+            retries
+                .retain(|_, (p, _)| now_ms.saturating_sub(p.created_at_ms) <= CONFIRMATION_TTL_MS);
+            retries.remove(&(controller_node_id, challenge_arr))
+        };
+        let (pending, failures) = match retried {
+            Some(entry) => entry,
+            None => {
+                let taken = match self
+                    .confirmations
+                    .lock()
+                    .expect("confirmations mutex poisoned")
+                    .take(&controller_node_id, &challenge_arr, now_ms)
+                {
+                    Ok(p) => p,
+                    Err(ConfirmationError::Expired) | Err(ConfirmationError::NotFound) => {
+                        return TargetResponse::Error(make_error(
+                            Vec::new(),
+                            pb::ErrorCode::ChallengeExpired,
+                            "Confirmation request expired or was already used.",
+                        ));
+                    }
+                    Err(_) => {
+                        return TargetResponse::Error(make_error(
+                            Vec::new(),
+                            pb::ErrorCode::Denied,
+                            "Confirmation request could not be processed.",
+                        ));
+                    }
+                };
+                (taken, 0)
             }
         };
 
@@ -500,13 +523,15 @@ impl TargetEngine {
         // Verify Tier 3 / Tier 4 authenticator-app OTP before acquiring the exclusive Tier 2-4 semaphore.
         match pending.kind {
             pb::ChallengeKind::OtpStandard => {
-                let Some(otp) = reply.otp.as_deref() else {
+                let Some(otp) = reply_otp.as_deref() else {
                     let err = make_error(
                         request_id,
                         pb::ErrorCode::BadOtp,
                         "Enter your Standard authenticator code to run this action.",
                     );
-                    if let Some(id) = req_id_arr {
+                    let retry = self.keep_for_retry(&pending, failures);
+                    // Leave the dedup state as "awaiting confirmation" while retries remain.
+                    if !retry && let Some(id) = req_id_arr {
                         self.record_dedup_error(controller_node_id, id, &err);
                     }
                     return TargetResponse::Error(err);
@@ -516,20 +541,25 @@ impl TargetEngine {
                     .verify_standard_otp(&controller_node_id, otp)
                 {
                     let err = map_otp_error(request_id, otp_err);
-                    if let Some(id) = req_id_arr {
+                    let retry =
+                        otp_err == OtpError::BadOtp && self.keep_for_retry(&pending, failures);
+                    // Leave the dedup state as "awaiting confirmation" while retries remain.
+                    if !retry && let Some(id) = req_id_arr {
                         self.record_dedup_error(controller_node_id, id, &err);
                     }
                     return TargetResponse::Error(err);
                 }
             }
             pb::ChallengeKind::OtpElevated => {
-                let Some(otp) = reply.otp.as_deref() else {
+                let Some(otp) = reply_otp.as_deref() else {
                     let err = make_error(
                         request_id,
                         pb::ErrorCode::BadOtp,
                         "Enter your Elevated authenticator code to run this action.",
                     );
-                    if let Some(id) = req_id_arr {
+                    let retry = self.keep_for_retry(&pending, failures);
+                    // Leave the dedup state as "awaiting confirmation" while retries remain.
+                    if !retry && let Some(id) = req_id_arr {
                         self.record_dedup_error(controller_node_id, id, &err);
                     }
                     return TargetResponse::Error(err);
@@ -539,7 +569,10 @@ impl TargetEngine {
                     .verify_elevated_otp(&controller_node_id, otp)
                 {
                     let err = map_otp_error(request_id, otp_err);
-                    if let Some(id) = req_id_arr {
+                    let retry =
+                        otp_err == OtpError::BadOtp && self.keep_for_retry(&pending, failures);
+                    // Leave the dedup state as "awaiting confirmation" while retries remain.
+                    if !retry && let Some(id) = req_id_arr {
                         self.record_dedup_error(controller_node_id, id, &err);
                     }
                     return TargetResponse::Error(err);
@@ -584,8 +617,45 @@ impl TargetEngine {
         response
     }
 
+    /// Keeps a challenge after a wrong code until its attempts run out.
+    fn keep_for_retry(&self, pending: &PendingConfirmation, failures: u8) -> bool {
+        let failures = failures.saturating_add(1);
+        if failures >= MAX_OTP_ATTEMPTS_PER_CHALLENGE {
+            return false;
+        }
+        self.otp_retries
+            .lock()
+            .expect("otp retries mutex poisoned")
+            .insert(
+                (pending.controller_node_id, pending.challenge_id),
+                (pending.clone(), failures),
+            );
+        true
+    }
+
     /// Cancels active interruptible Actions belonging to `controller_node_id` matching `request_id` or `batch_id`.
     /// Non-interruptible Actions (e.g. `pkg.install`) are never killed by `Cancel`.
+    /// Synchronously engages the local Tier 9 Halt latch: blocks all new remote work and
+    /// signals cancellation to interruptible active Actions. Returns pending non-interruptible
+    /// request IDs (for example an in-flight `pkg.install`). Requires neither unlock nor OTP.
+    pub fn trigger_local_halt(&self) -> Vec<Vec<u8>> {
+        self.policy
+            .lock()
+            .expect("policy mutex poisoned")
+            .set_remote_control_killed(true);
+
+        let mut pending_request_ids = Vec::new();
+        let active = self.active_actions.lock().expect("active_actions poisoned");
+        for (req_id, action) in active.iter() {
+            if action.interruptible {
+                let _ = action.cancel_tx.send(true);
+            } else {
+                pending_request_ids.push(req_id.clone());
+            }
+        }
+        pending_request_ids
+    }
+
     pub fn handle_cancel(&self, controller_node_id: NodeId, cancel: pb::Cancel) -> usize {
         let Some(what) = cancel.what else {
             return 0;

@@ -1,26 +1,38 @@
 //! `ofod`: desktop daemon wrapping `libofo_node` and `ofo-target::TargetEngine`
 //! over split `0600` local IPC sockets.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(feature = "target")]
+use std::collections::HashSet;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
+#[cfg(feature = "voice-sherpa")]
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
 use clap::{Parser, ValueEnum};
+#[cfg(feature = "target")]
+use libofo_node::GrantPolicy;
 use libofo_node::{
-    ADMIN_SOCK_NAME, AdminServer, BoottimeClockSource, BoxFuture, CONTROL_SOCK_NAME,
-    CommandContext, ControlServer, ControllerSessionConfig, DiscoveryObserver, DiscoveryStatus,
-    GrantPolicy, HappyEyeballsConfig, LocalCommandHandler, MdnsAdvertiser, MdnsBrowser,
-    NegativeEndpointCache, NodeError, NodeMode, NodeRuntime, OfoNode, OfoNodeRuntime,
-    PairingCoordinator, PolkitLocalAuth, SameUidLocalAuth, TargetTcpListener, TransportError,
-    Visibility, WarmDiscoveryCache, boottime_now_ms, open_session_happy_eyeballs,
+    AdminServer, BoottimeClockSource, BoxFuture, CommandContext, ControlServer,
+    ControllerSessionConfig, DiscoveryObserver, DiscoveryStatus, FreshLocalAuth,
+    HappyEyeballsConfig, LocalCommandHandler, MdnsAdvertiser, MdnsBrowser, NegativeEndpointCache,
+    NodeError, NodeMode, NodeRuntime, OfoNode, OfoNodeRuntime, OtpEnrollmentInfo,
+    PairingCoordinator, PairingHandler, PolkitLocalAuth, SameUidLocalAuth, TargetTcpListener,
+    TransportError, Visibility, WarmDiscoveryCache, boottime_now_ms, open_session_happy_eyeballs,
+    resolve_ipc_socket_paths,
 };
-use ofo_catalog::{CapabilityId, Tier};
+#[cfg(any(feature = "controller", feature = "target"))]
+use ofo_catalog::CapabilityId;
+#[cfg(feature = "target")]
+use ofo_catalog::Tier;
 use ofo_proto::pb;
+#[cfg(feature = "target")]
 use ofo_target::{
-    AdapterRegistry, AllowlistConfig, ControllerGrant, DefaultPolkitChecker, ProcessExecutor,
-    TargetEngine, TargetPolicy, TargetResponse,
+    AdapterRegistry, AllowlistConfig, ControllerGrant, DefaultPolkitChecker, NodeId, OtpError,
+    OtpVerifier, ProcessExecutor, SecretStore, TargetEngine, TargetPolicy, TargetResponse,
+    current_unix_secs, verify_totp_code,
 };
 use tokio::sync::watch;
 
@@ -67,7 +79,16 @@ struct Args {
     /// Optional TCP port override for Target LAN listener (`target` / `dual` modes only; defaults to 15615 with fallback).
     #[arg(long)]
     port: Option<u16>,
+
+    /// Directory containing BLAKE3-verified offline voice models (`controller` / `dual` with `voice-sherpa`).
+    #[arg(long)]
+    models_root: Option<PathBuf>,
 }
+
+#[cfg(feature = "bluer")]
+mod ble;
+#[cfg(feature = "voice-sherpa")]
+mod voice;
 
 const MAX_TRACKED_REMOTE_CORRELATIONS: usize = 64;
 
@@ -103,27 +124,263 @@ impl BoundedPeerMap {
 
 struct OfodCommandHandler {
     node: Arc<OfoNode>,
+    #[cfg(feature = "target")]
     engine: Option<Arc<TargetEngine>>,
     warm_cache: Option<Arc<WarmDiscoveryCache>>,
     negative_cache: Option<Arc<NegativeEndpointCache>>,
     pending_remote_challenges: Mutex<BoundedPeerMap>,
     recent_remote_requests: Mutex<BoundedPeerMap>,
+    #[cfg(feature = "controller")]
+    intent_pipeline: ofo_controller::IntentPipeline,
+    #[cfg(feature = "controller")]
+    sessions: Mutex<ofo_controller::SessionManager>,
 }
 
 impl OfodCommandHandler {
     fn new(
         node: Arc<OfoNode>,
-        engine: Option<Arc<TargetEngine>>,
+        #[cfg(feature = "target")] engine: Option<Arc<TargetEngine>>,
         warm_cache: Option<Arc<WarmDiscoveryCache>>,
         negative_cache: Option<Arc<NegativeEndpointCache>>,
     ) -> Self {
         Self {
             node,
+            #[cfg(feature = "target")]
             engine,
             warm_cache,
             negative_cache,
             pending_remote_challenges: Mutex::new(BoundedPeerMap::default()),
             recent_remote_requests: Mutex::new(BoundedPeerMap::default()),
+            #[cfg(feature = "controller")]
+            intent_pipeline: ofo_controller::IntentPipeline::default(),
+            #[cfg(feature = "controller")]
+            sessions: Mutex::new(ofo_controller::SessionManager::default()),
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    fn build_live_directory(&self) -> ofo_controller::PeerDirectory {
+        let self_id = *self.node.identity().node_id();
+        let mut dir = ofo_controller::PeerDirectory::new(
+            self_id,
+            self.node.identity().display_id(),
+            !self.node.mode().has_target(),
+        );
+        if let Some(cdb) = self.node.controller_db()
+            && let Ok(peers) = cdb.list_peers(false)
+        {
+            for p in peers {
+                let display_name = if p.name.trim().is_empty() {
+                    libofo_node::format_peer_label("", &p.display_id)
+                } else {
+                    p.name
+                };
+                dir.upsert_peer(ofo_controller::PeerInfo::new(p.node_id, display_name));
+            }
+        }
+        dir
+    }
+
+    #[cfg(feature = "controller")]
+    fn resolve_text_submit(
+        &self,
+        req_id: Vec<u8>,
+        cmd: pb::Command,
+    ) -> Result<pb::Command, Vec<pb::Frame>> {
+        let text = cmd
+            .args
+            .iter()
+            .find(|a| a.name == "text")
+            .and_then(|a| match &a.value {
+                Some(pb::arg::Value::StringValue(s)) => Some(s.as_str()),
+                _ => None,
+            })
+            .unwrap_or("")
+            .trim();
+        if text.is_empty() {
+            return Err(vec![Self::error_frame(
+                req_id,
+                pb::ErrorCode::InvalidArgs,
+                "Missing `text` argument.",
+            )]);
+        }
+        let surface_id = cmd
+            .args
+            .iter()
+            .find(|a| a.name == "surface_id")
+            .and_then(|a| match &a.value {
+                Some(pb::arg::Value::StringValue(s)) => Some(s.as_str()),
+                _ => None,
+            })
+            .unwrap_or("default");
+
+        let surface = ofo_controller::UiSurfaceId::custom(surface_id);
+        let dir = self.build_live_directory();
+        let input = ofo_controller::PipelineInput::from_text(text);
+        let output = {
+            let mut sessions = self.sessions.lock().expect("sessions mutex poisoned");
+            self.intent_pipeline
+                .evaluate(&surface, &mut sessions, &dir, &input)
+        };
+
+        let self_id = *self.node.identity().node_id();
+        match output.outcome {
+            ofo_controller::PipelineOutcome::Ready(resolved) => {
+                let mut target_node = match &resolved.target {
+                    ofo_controller::TargetRef::Node(n) => n.node_id.to_vec(),
+                    ofo_controller::TargetRef::Group { .. } => resolved
+                        .target
+                        .nodes()
+                        .first()
+                        .map(|n| n.node_id.to_vec())
+                        .unwrap_or_default(),
+                };
+                if target_node == self_id && resolved.capability != CapabilityId::ControlKill {
+                    let lower = text.to_ascii_lowercase();
+                    let mentions_self = lower.contains("this device")
+                        || lower.contains("my device")
+                        || lower.contains("myself")
+                        || lower.contains("self")
+                        || lower.contains("local");
+                    if !mentions_self {
+                        target_node.clear();
+                    }
+                }
+                let mut meta = cmd.meta.unwrap_or_default();
+                meta.target_node = target_node;
+                meta.origin = pb::Origin::Text as i32;
+                Ok(pb::Command {
+                    meta: Some(meta),
+                    capability: resolved.capability.as_str().to_owned(),
+                    args: resolved.to_proto_args(),
+                    batch_id: None,
+                })
+            }
+            ofo_controller::PipelineOutcome::NeedsConfirmation {
+                challenge_id,
+                prompt,
+                ..
+            } => Err(vec![pb::Frame {
+                freshness_token: None,
+                body: Some(pb::frame::Body::Result(pb::Result {
+                    request_id: req_id,
+                    status: pb::Status::Ok as i32,
+                    values: vec![
+                        pb::Arg {
+                            name: "status".into(),
+                            value: Some(pb::arg::Value::StringValue(
+                                "confirmation_required".into(),
+                            )),
+                        },
+                        pb::Arg {
+                            name: "challenge_id".into(),
+                            value: Some(pb::arg::Value::StringValue(
+                                challenge_id
+                                    .iter()
+                                    .map(|b| format!("{b:02x}"))
+                                    .collect::<String>(),
+                            )),
+                        },
+                        pb::Arg {
+                            name: "message".into(),
+                            value: Some(pb::arg::Value::StringValue(prompt)),
+                        },
+                    ],
+                    files: Vec::new(),
+                    items: Vec::new(),
+                    pending_request_ids: Vec::new(),
+                })),
+            }]),
+            ofo_controller::PipelineOutcome::NeedsClarification { prompt, .. } => {
+                Err(vec![Self::error_frame(
+                    req_id,
+                    pb::ErrorCode::InvalidArgs,
+                    prompt,
+                )])
+            }
+            ofo_controller::PipelineOutcome::Cancel { .. } => Err(vec![pb::Frame {
+                freshness_token: None,
+                body: Some(pb::frame::Body::Result(pb::Result {
+                    request_id: req_id,
+                    status: pb::Status::Cancelled as i32,
+                    values: vec![pb::Arg {
+                        name: "message".into(),
+                        value: Some(pb::arg::Value::StringValue("Cancelled.".into())),
+                    }],
+                    files: Vec::new(),
+                    items: Vec::new(),
+                    pending_request_ids: Vec::new(),
+                })),
+            }]),
+            ofo_controller::PipelineOutcome::Refused { message, .. } => {
+                Err(vec![Self::error_frame(
+                    req_id,
+                    pb::ErrorCode::Denied,
+                    message,
+                )])
+            }
+            ofo_controller::PipelineOutcome::Unmatched { message } => Err(vec![Self::error_frame(
+                req_id,
+                pb::ErrorCode::UnknownCapability,
+                message,
+            )]),
+            ofo_controller::PipelineOutcome::ConfirmationDecision {
+                approved,
+                capability,
+                args,
+                target,
+                ..
+            } => {
+                if !approved {
+                    return Err(vec![pb::Frame {
+                        freshness_token: None,
+                        body: Some(pb::frame::Body::Result(pb::Result {
+                            request_id: req_id,
+                            status: pb::Status::Cancelled as i32,
+                            values: vec![pb::Arg {
+                                name: "message".into(),
+                                value: Some(pb::arg::Value::StringValue("Cancelled.".into())),
+                            }],
+                            files: Vec::new(),
+                            items: Vec::new(),
+                            pending_request_ids: Vec::new(),
+                        })),
+                    }]);
+                }
+                let def = capability.def();
+                let resolved = ofo_controller::ResolvedCommand {
+                    capability,
+                    args,
+                    target,
+                    tier: def.tier,
+                    approval_kind: def.tier.approval_kind(),
+                    requires_fresh_controller_unlock: def.tier.requires_fresh_controller_unlock(),
+                    bypasses_freshness_token: def.tier.bypasses_freshness_token(),
+                };
+                let target_node = match &resolved.target {
+                    ofo_controller::TargetRef::Node(n) => n.node_id.to_vec(),
+                    ofo_controller::TargetRef::Group { .. } => resolved
+                        .target
+                        .nodes()
+                        .first()
+                        .map(|n| n.node_id.to_vec())
+                        .unwrap_or_default(),
+                };
+                let mut meta = cmd.meta.unwrap_or_default();
+                meta.target_node = target_node;
+                meta.origin = pb::Origin::Text as i32;
+                Ok(pb::Command {
+                    meta: Some(meta),
+                    capability: resolved.capability.as_str().to_owned(),
+                    args: resolved.to_proto_args(),
+                    batch_id: None,
+                })
+            }
+            ofo_controller::PipelineOutcome::TargetError(_) => Err(vec![Self::error_frame(
+                req_id,
+                pb::ErrorCode::InvalidArgs,
+                output.message,
+            )]),
         }
     }
 
@@ -133,6 +390,7 @@ impl OfodCommandHandler {
     }
 
     /// Synchronizes `target.db` kill-latch and active (non-revoked) per-Controller grants into `TargetEngine::policy()`.
+    #[cfg(feature = "target")]
     fn sync_policy_from_db(&self) {
         let Some(engine) = &self.engine else {
             return;
@@ -142,8 +400,9 @@ impl OfodCommandHandler {
         };
 
         let mut fresh_policy = TargetPolicy::new();
-        if let Ok(state) = target_db.node_state() {
-            fresh_policy.set_remote_control_killed(state.killed);
+        match target_db.node_state() {
+            Ok(state) => fresh_policy.set_remote_control_killed(state.killed),
+            Err(_) => fresh_policy.set_remote_control_killed(true),
         }
 
         let active_controllers: HashSet<[u8; 32]> = target_db
@@ -219,6 +478,7 @@ impl OfodCommandHandler {
             })
     }
 
+    #[cfg(feature = "target")]
     fn response_status_code(resp: &TargetResponse) -> u32 {
         match resp {
             TargetResponse::Result(r) => r.status as u32,
@@ -236,6 +496,7 @@ impl OfodCommandHandler {
         }
     }
 
+    #[cfg(feature = "target")]
     fn to_frame(resp: TargetResponse) -> pb::Frame {
         pb::Frame {
             freshness_token: None,
@@ -358,42 +619,64 @@ impl OfodCommandHandler {
 
 impl LocalCommandHandler for OfodCommandHandler {
     fn capability_list(&self) -> BoxFuture<'_, Result<pb::CapabilityList, NodeError>> {
-        let list = self.engine.as_ref().map(|e| e.build_manifest().0);
-        Box::pin(async move {
-            Ok(list.unwrap_or(pb::CapabilityList {
+        #[cfg(feature = "target")]
+        let list = self
+            .engine
+            .as_ref()
+            .map(|e| e.build_manifest().0)
+            .unwrap_or(pb::CapabilityList {
                 capabilities: Vec::new(),
-            }))
-        })
+            });
+        #[cfg(not(feature = "target"))]
+        let list = pb::CapabilityList {
+            capabilities: Vec::new(),
+        };
+        Box::pin(async move { Ok(list) })
     }
 
     fn issue_freshness_token(
         &self,
         ctx: CommandContext,
     ) -> BoxFuture<'_, Result<[u8; 16], NodeError>> {
-        let actor_id = self.actor_node_id(&ctx);
-        let session_id = ctx.session_id;
-        let engine = self.engine.clone();
-        let node = Arc::clone(&self.node);
-        Box::pin(async move {
-            if let Some(engine) = engine {
-                engine
-                    .issue_session_freshness_token(actor_id, session_id)
-                    .map_err(|err| NodeError::InvalidArgument(err.message))
-            } else {
+        #[cfg(feature = "target")]
+        {
+            let actor_id = self.actor_node_id(&ctx);
+            let session_id = ctx.session_id;
+            let engine = self.engine.clone();
+            let node = Arc::clone(&self.node);
+            Box::pin(async move {
+                if let Some(engine) = engine {
+                    engine
+                        .issue_session_freshness_token(actor_id, session_id)
+                        .map_err(|err| NodeError::InvalidArgument(err.message))
+                } else {
+                    libofo_node::DefaultCommandHandler::new(node)
+                        .issue_freshness_token(ctx)
+                        .await
+                }
+            })
+        }
+        #[cfg(not(feature = "target"))]
+        {
+            let node = Arc::clone(&self.node);
+            Box::pin(async move {
                 libofo_node::DefaultCommandHandler::new(node)
                     .issue_freshness_token(ctx)
                     .await
-            }
-        })
+            })
+        }
     }
 
     fn session_closed(&self, ctx: CommandContext) {
+        #[cfg(feature = "target")]
         if let Some(sid) = ctx.session_id
             && let Some(engine) = &self.engine
         {
             let actor_id = self.actor_node_id(&ctx);
             engine.discard_session_tokens(&actor_id, sid);
         }
+        #[cfg(not(feature = "target"))]
+        let _ = ctx;
     }
 
     fn handle_command(
@@ -408,6 +691,43 @@ impl LocalCommandHandler for OfodCommandHandler {
         let self_id = *self.node.identity().node_id();
         let is_remote_source = ctx.authenticated_source_node.is_some();
         Box::pin(async move {
+            let (cmd, cap_name) = if !is_remote_source && cap_name == "command.text" {
+                if !self.node.mode().has_controller() {
+                    return vec![Self::error_frame(
+                        req_id,
+                        pb::ErrorCode::Denied,
+                        "This node is running in target-only mode and cannot accept text commands.",
+                    )];
+                }
+                #[cfg(feature = "controller")]
+                match self.resolve_text_submit(req_id.clone(), cmd) {
+                    Ok(resolved_cmd) => {
+                        let resolved_cap = resolved_cmd.capability.clone();
+                        (resolved_cmd, resolved_cap)
+                    }
+                    Err(frames) => return frames,
+                }
+                #[cfg(not(feature = "controller"))]
+                {
+                    let _ = cmd;
+                    return vec![Self::error_frame(
+                        req_id,
+                        pb::ErrorCode::UnknownCapability,
+                        "Text intent parsing is not enabled in this daemon build (requires `controller` feature).",
+                    )];
+                }
+            } else {
+                (cmd, cap_name)
+            };
+
+            if cap_name != "control.kill" && self.node.audit_db().is_restricted() {
+                return vec![Self::error_frame(
+                    req_id,
+                    pb::ErrorCode::Denied,
+                    "Audit ledger is degraded; only control.kill is allowed until repaired.",
+                )];
+            }
+
             let target_bytes = cmd
                 .meta
                 .as_ref()
@@ -431,40 +751,68 @@ impl LocalCommandHandler for OfodCommandHandler {
                     pb::ErrorCode::InvalidArgs,
                     "Request target_node must be empty or 32 bytes.",
                 )];
+            } else if !is_remote_source
+                && target_bytes.is_empty()
+                && cap_name != "control.kill"
+                && let Some(active_id) = self
+                    .node
+                    .controller_db()
+                    .and_then(|db| db.active_target().ok())
+                    .flatten()
+                && active_id != self_id
+            {
+                let mut forwarded = cmd;
+                let meta = forwarded.meta.get_or_insert_with(pb::RequestMeta::default);
+                meta.target_node = active_id.to_vec();
+                return self
+                    .forward_command_to_peer(active_id, req_id, forwarded)
+                    .await;
             }
 
-            let Some(engine) = &self.engine else {
-                return vec![Self::error_frame(
+            #[cfg(not(feature = "target"))]
+            {
+                let _ = (actor_id, session_id, cmd);
+                vec![Self::error_frame(
                     req_id,
                     pb::ErrorCode::Denied,
-                    "This node is running in controller-only mode and cannot execute local Target actions.",
-                )];
-            };
-
-            self.sync_policy_from_db();
-
-            let resp = engine
-                .handle_command_in_session(actor_id, session_id, cmd)
-                .await;
-            if cap_name == "control.kill"
-                && matches!(
-                    &resp,
-                    TargetResponse::Result(r)
-                        if r.status == pb::Status::Killed as i32
-                            || r.status == pb::Status::KillPendingNonInterruptible as i32
-                )
-                && let Some(target_db) = self.node.target_db()
-                && let Err(err) = target_db.set_killed(true, Some(boottime_now_ms()))
-            {
-                eprintln!("failed to persist kill state in target.db: {err}");
+                    "This `ofod` binary was built without the `target` feature and cannot execute local Target actions.",
+                )]
             }
-
-            if let Err(err) =
-                self.audit_outcome(actor_id, &cap_name, Self::response_status_code(&resp))
+            #[cfg(feature = "target")]
             {
-                return vec![Self::error_frame(req_id, pb::ErrorCode::Denied, err)];
+                let Some(engine) = &self.engine else {
+                    return vec![Self::error_frame(
+                        req_id,
+                        pb::ErrorCode::Denied,
+                        "This node is running in controller-only mode and cannot execute local Target actions.",
+                    )];
+                };
+
+                self.sync_policy_from_db();
+
+                let resp = engine
+                    .handle_command_in_session(actor_id, session_id, cmd)
+                    .await;
+                if cap_name == "control.kill"
+                    && matches!(
+                        &resp,
+                        TargetResponse::Result(r)
+                            if r.status == pb::Status::Killed as i32
+                                || r.status == pb::Status::KillPendingNonInterruptible as i32
+                    )
+                    && let Some(target_db) = self.node.target_db()
+                    && let Err(err) = target_db.set_killed(true, Some(boottime_now_ms()))
+                {
+                    eprintln!("failed to persist kill state in target.db: {err}");
+                }
+
+                if let Err(err) =
+                    self.audit_outcome(actor_id, &cap_name, Self::response_status_code(&resp))
+                {
+                    return vec![Self::error_frame(req_id, pb::ErrorCode::Denied, err)];
+                }
+                vec![Self::to_frame(resp)]
             }
-            vec![Self::to_frame(resp)]
         })
     }
 
@@ -475,6 +823,14 @@ impl LocalCommandHandler for OfodCommandHandler {
         let self_id = *self.node.identity().node_id();
         let is_remote_source = ctx.authenticated_source_node.is_some();
         Box::pin(async move {
+            if self.node.audit_db().is_restricted() {
+                return vec![Self::error_frame(
+                    req_id,
+                    pb::ErrorCode::Denied,
+                    "Audit ledger is degraded; plans are refused until repaired.",
+                )];
+            }
+
             let target_bytes = plan
                 .meta
                 .as_ref()
@@ -498,26 +854,53 @@ impl LocalCommandHandler for OfodCommandHandler {
                     pb::ErrorCode::InvalidArgs,
                     "Request target_node must be empty or 32 bytes.",
                 )];
+            } else if !is_remote_source
+                && target_bytes.is_empty()
+                && let Some(active_id) = self
+                    .node
+                    .controller_db()
+                    .and_then(|db| db.active_target().ok())
+                    .flatten()
+                && active_id != self_id
+            {
+                let mut forwarded = plan;
+                let meta = forwarded.meta.get_or_insert_with(pb::RequestMeta::default);
+                meta.target_node = active_id.to_vec();
+                return self
+                    .forward_plan_to_peer(active_id, req_id, forwarded)
+                    .await;
             }
 
-            let Some(engine) = &self.engine else {
-                return vec![Self::error_frame(
+            #[cfg(not(feature = "target"))]
+            {
+                let _ = (actor_id, session_id, plan);
+                vec![Self::error_frame(
                     req_id,
                     pb::ErrorCode::Denied,
-                    "This node is running in controller-only mode and cannot execute local Target actions.",
-                )];
-            };
-
-            self.sync_policy_from_db();
-            let resp = engine
-                .handle_plan_in_session(actor_id, session_id, plan)
-                .await;
-            if let Err(err) =
-                self.audit_outcome(actor_id, "plan", Self::response_status_code(&resp))
-            {
-                return vec![Self::error_frame(req_id, pb::ErrorCode::Denied, err)];
+                    "This `ofod` binary was built without the `target` feature and cannot execute local Target actions.",
+                )]
             }
-            vec![Self::to_frame(resp)]
+            #[cfg(feature = "target")]
+            {
+                let Some(engine) = &self.engine else {
+                    return vec![Self::error_frame(
+                        req_id,
+                        pb::ErrorCode::Denied,
+                        "This node is running in controller-only mode and cannot execute local Target actions.",
+                    )];
+                };
+
+                self.sync_policy_from_db();
+                let resp = engine
+                    .handle_plan_in_session(actor_id, session_id, plan)
+                    .await;
+                if let Err(err) =
+                    self.audit_outcome(actor_id, "plan", Self::response_status_code(&resp))
+                {
+                    return vec![Self::error_frame(req_id, pb::ErrorCode::Denied, err)];
+                }
+                vec![Self::to_frame(resp)]
+            }
         })
     }
 
@@ -555,33 +938,45 @@ impl LocalCommandHandler for OfodCommandHandler {
                 }
             }
 
-            let Some(engine) = &self.engine else {
-                return vec![Self::error_frame(
+            #[cfg(not(feature = "target"))]
+            {
+                let _ = (actor_id, cancel);
+                vec![Self::error_frame(
                     Vec::new(),
                     pb::ErrorCode::Denied,
-                    "This node is running in controller-only mode and cannot cancel local Target actions.",
-                )];
-            };
-            let cancelled = engine.handle_cancel(actor_id, cancel);
-            if let Err(err) =
-                self.audit_outcome(actor_id, "control.cancel", pb::Status::Cancelled as u32)
-            {
-                return vec![Self::error_frame(Vec::new(), pb::ErrorCode::Denied, err)];
+                    "This `ofod` binary was built without the `target` feature and cannot cancel local Target actions.",
+                )]
             }
-            vec![pb::Frame {
-                freshness_token: None,
-                body: Some(pb::frame::Body::Result(pb::Result {
-                    request_id: Vec::new(),
-                    status: pb::Status::Cancelled as i32,
-                    values: vec![pb::Arg {
-                        name: "cancelled".into(),
-                        value: Some(pb::arg::Value::IntValue(cancelled as i64)),
-                    }],
-                    files: Vec::new(),
-                    items: Vec::new(),
-                    pending_request_ids: Vec::new(),
-                })),
-            }]
+            #[cfg(feature = "target")]
+            {
+                let Some(engine) = &self.engine else {
+                    return vec![Self::error_frame(
+                        Vec::new(),
+                        pb::ErrorCode::Denied,
+                        "This node is running in controller-only mode and cannot cancel local Target actions.",
+                    )];
+                };
+                let cancelled = engine.handle_cancel(actor_id, cancel);
+                if let Err(err) =
+                    self.audit_outcome(actor_id, "control.cancel", pb::Status::Cancelled as u32)
+                {
+                    return vec![Self::error_frame(Vec::new(), pb::ErrorCode::Denied, err)];
+                }
+                vec![pb::Frame {
+                    freshness_token: None,
+                    body: Some(pb::frame::Body::Result(pb::Result {
+                        request_id: Vec::new(),
+                        status: pb::Status::Cancelled as i32,
+                        values: vec![pb::Arg {
+                            name: "cancelled".into(),
+                            value: Some(pb::arg::Value::IntValue(cancelled as i64)),
+                        }],
+                        files: Vec::new(),
+                        items: Vec::new(),
+                        pending_request_ids: Vec::new(),
+                    })),
+                }]
+            }
         })
     }
 
@@ -620,24 +1015,36 @@ impl LocalCommandHandler for OfodCommandHandler {
                 }
             }
 
-            let Some(engine) = &self.engine else {
-                return vec![Self::error_frame(
+            #[cfg(not(feature = "target"))]
+            {
+                let _ = (actor_id, reply);
+                vec![Self::error_frame(
                     req_id,
                     pb::ErrorCode::Denied,
-                    "This node is running in controller-only mode and cannot execute local Target actions.",
-                )];
-            };
-
-            self.sync_policy_from_db();
-            let resp = engine.handle_confirmation_reply(actor_id, reply).await;
-            if let Err(err) = self.audit_outcome(
-                actor_id,
-                "confirmation.reply",
-                Self::response_status_code(&resp),
-            ) {
-                return vec![Self::error_frame(req_id, pb::ErrorCode::Denied, err)];
+                    "This `ofod` binary was built without the `target` feature and cannot execute local Target actions.",
+                )]
             }
-            vec![Self::to_frame(resp)]
+            #[cfg(feature = "target")]
+            {
+                let Some(engine) = &self.engine else {
+                    return vec![Self::error_frame(
+                        req_id,
+                        pb::ErrorCode::Denied,
+                        "This node is running in controller-only mode and cannot execute local Target actions.",
+                    )];
+                };
+
+                self.sync_policy_from_db();
+                let resp = engine.handle_confirmation_reply(actor_id, reply).await;
+                if let Err(err) = self.audit_outcome(
+                    actor_id,
+                    "confirmation.reply",
+                    Self::response_status_code(&resp),
+                ) {
+                    return vec![Self::error_frame(req_id, pb::ErrorCode::Denied, err)];
+                }
+                vec![Self::to_frame(resp)]
+            }
         })
     }
 
@@ -650,6 +1057,7 @@ impl LocalCommandHandler for OfodCommandHandler {
     }
 }
 
+#[cfg(feature = "target")]
 fn default_self_grant() -> ControllerGrant {
     ControllerGrant {
         max_tier: Tier::Disruptive,
@@ -659,6 +1067,10 @@ fn default_self_grant() -> ControllerGrant {
 }
 
 fn default_data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join("Library/Application Support/ofo");
+    }
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
         return PathBuf::from(xdg).join("ofo");
     }
@@ -668,7 +1080,193 @@ fn default_data_dir() -> PathBuf {
     PathBuf::from(".ofo")
 }
 
-fn build_local_target_engine(node: &OfoNode) -> Arc<TargetEngine> {
+#[cfg(feature = "target")]
+struct OfodOtpVerifier {
+    node: Arc<OfoNode>,
+    secrets: Arc<SecretStore>,
+}
+
+#[cfg(feature = "target")]
+impl OtpVerifier for OfodOtpVerifier {
+    fn verify_standard_otp(&self, controller: &NodeId, otp: &str) -> Result<(), OtpError> {
+        let Some(target_db) = self.node.target_db() else {
+            return Err(OtpError::Unavailable);
+        };
+        let now_boot = boottime_now_ms();
+        let state = target_db
+            .get_otp_state(controller)
+            .map_err(|_| OtpError::Unavailable)?;
+        if state.manual_unlock_required
+            || state
+                .locked_until_boottime_ms
+                .is_some_and(|until| now_boot < until)
+        {
+            return Err(OtpError::LockedOut);
+        }
+        let secret = self
+            .secrets
+            .secret_for(controller)
+            .map_err(|_| OtpError::Unavailable)?
+            .ok_or(OtpError::Unavailable)?;
+        let Some(step) = verify_totp_code(&secret, otp, current_unix_secs()) else {
+            let record = target_db
+                .record_otp_failure(controller, now_boot)
+                .map_err(|_| OtpError::Unavailable)?;
+            if record.manual_unlock_required
+                || record
+                    .locked_until_boottime_ms
+                    .is_some_and(|until| now_boot < until)
+            {
+                return Err(OtpError::LockedOut);
+            }
+            return Err(OtpError::BadOtp);
+        };
+        match target_db.record_otp_success(controller, step) {
+            Ok(()) => Ok(()),
+            Err(NodeError::InvalidArgument(_)) => {
+                let record = target_db
+                    .record_otp_failure(controller, now_boot)
+                    .map_err(|_| OtpError::Unavailable)?;
+                if record.manual_unlock_required
+                    || record
+                        .locked_until_boottime_ms
+                        .is_some_and(|until| now_boot < until)
+                {
+                    Err(OtpError::LockedOut)
+                } else {
+                    Err(OtpError::BadOtp)
+                }
+            }
+            Err(_) => Err(OtpError::Unavailable),
+        }
+    }
+
+    fn verify_elevated_otp(&self, _controller: &NodeId, _otp: &str) -> Result<(), OtpError> {
+        Err(OtpError::Unavailable)
+    }
+}
+
+struct OfodRuntime {
+    inner: OfoNodeRuntime,
+    #[cfg(feature = "target")]
+    otp_store: Option<Arc<SecretStore>>,
+    warm_cache: Option<Arc<WarmDiscoveryCache>>,
+    negative_cache: Option<Arc<NegativeEndpointCache>>,
+    discovery_observer: Option<Arc<OfodDiscoveryObserver>>,
+}
+
+impl NodeRuntime for OfodRuntime {
+    fn node(&self) -> &OfoNode {
+        self.inner.node()
+    }
+
+    fn command_handler(&self) -> &dyn LocalCommandHandler {
+        self.inner.command_handler()
+    }
+
+    fn pairing_handler(&self) -> &dyn PairingHandler {
+        self.inner.pairing_handler()
+    }
+
+    fn local_auth(&self) -> &dyn FreshLocalAuth {
+        self.inner.local_auth()
+    }
+
+    fn discovery_observer(&self) -> &dyn DiscoveryObserver {
+        self.inner.discovery_observer()
+    }
+
+    fn warm_cache(&self) -> Option<Arc<WarmDiscoveryCache>> {
+        self.warm_cache.clone()
+    }
+
+    fn negative_cache(&self) -> Option<Arc<NegativeEndpointCache>> {
+        self.negative_cache.clone()
+    }
+
+    fn is_otp_enrolled(&self, controller_node_id: &[u8; 32]) -> bool {
+        #[cfg(feature = "target")]
+        {
+            self.otp_store
+                .as_ref()
+                .and_then(|s| s.is_enrolled(controller_node_id).ok())
+                .unwrap_or(false)
+        }
+        #[cfg(not(feature = "target"))]
+        {
+            let _ = controller_node_id;
+            false
+        }
+    }
+
+    fn mdns_label(&self) -> Option<String> {
+        self.discovery_observer.as_ref().and_then(|o| {
+            o.advertiser
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().and_then(|a| a.advertised_instance()))
+        })
+    }
+
+    fn enroll_otp(&self, controller_id: &str) -> Result<OtpEnrollmentInfo, NodeError> {
+        #[cfg(not(feature = "target"))]
+        {
+            let _ = controller_id;
+            Err(NodeError::InvalidArgument(
+                "This `ofod` binary was built without the `target` feature; OTP enrollment requires Target or Dual node mode."
+                    .into(),
+            ))
+        }
+        #[cfg(feature = "target")]
+        {
+            let Some(store) = &self.otp_store else {
+                return Err(NodeError::InvalidArgument(
+                    "OTP enrollment requires Target or Dual node mode.".into(),
+                ));
+            };
+            let Some(tdb) = self.node().target_db() else {
+                return Err(NodeError::InvalidArgument(
+                    "OTP enrollment requires Target or Dual node mode.".into(),
+                ));
+            };
+            let trimmed = controller_id.trim();
+            let peer = tdb
+                .list_paired_controllers(false)?
+                .into_iter()
+                .find(|c| {
+                    let hex_id: String = c
+                        .controller_node_id
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                    c.display_id == trimmed || hex_id == trimmed
+                })
+                .ok_or_else(|| {
+                    NodeError::InvalidArgument(format!("Unknown trusted controller `{trimmed}`."))
+                })?;
+            let enrolled = store
+                .enroll(&peer.controller_node_id, &peer.display_id)
+                .map_err(NodeError::Ipc)?;
+            let controller_node_id_hex: String = peer
+                .controller_node_id
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            Ok(OtpEnrollmentInfo {
+                controller_display_id: enrolled.controller_display_id,
+                controller_node_id_hex,
+                secret_base32: enrolled.secret_base32,
+                otpauth_uri: enrolled.otpauth_uri,
+            })
+        }
+    }
+}
+
+#[cfg(feature = "target")]
+fn build_local_target_engine(
+    node: &Arc<OfoNode>,
+    otp_store: &Arc<SecretStore>,
+) -> Arc<TargetEngine> {
     let node_id = *node.identity().node_id();
     let allowlists = Arc::new(AllowlistConfig::default());
     let polkit = Arc::new(DefaultPolkitChecker::default());
@@ -676,19 +1274,30 @@ fn build_local_target_engine(node: &OfoNode) -> Arc<TargetEngine> {
 
     let mut policy = TargetPolicy::new();
     policy.set_grant(node_id, default_self_grant());
-    if let Some(target_db) = node.target_db()
-        && let Ok(state) = target_db.node_state()
-    {
-        policy.set_remote_control_killed(state.killed);
+    if let Some(target_db) = node.target_db() {
+        match target_db.node_state() {
+            Ok(state) => policy.set_remote_control_killed(state.killed),
+            Err(_) => policy.set_remote_control_killed(true),
+        }
     }
 
-    Arc::new(TargetEngine::new(node_id, adapters).with_policy(policy))
+    let verifier = Arc::new(OfodOtpVerifier {
+        node: Arc::clone(node),
+        secrets: Arc::clone(otp_store),
+    });
+
+    Arc::new(
+        TargetEngine::new(node_id, adapters)
+            .with_policy(policy)
+            .with_otp_verifier(verifier),
+    )
 }
 
 #[derive(Default)]
 struct OfodDiscoveryObserver {
     listening_port: std::sync::Mutex<Option<u16>>,
     advertiser: std::sync::Mutex<Option<Arc<MdnsAdvertiser>>>,
+    warm_cache: Option<Arc<WarmDiscoveryCache>>,
 }
 
 impl OfodDiscoveryObserver {
@@ -732,6 +1341,20 @@ impl DiscoveryObserver for OfodDiscoveryObserver {
             advertised_hostname,
         }
     }
+
+    fn discovered_endpoints(&self) -> Vec<String> {
+        let Some(cache) = &self.warm_cache else {
+            return Vec::new();
+        };
+        cache
+            .candidates()
+            .into_iter()
+            .map(|ep| {
+                let state = if ep.pairing_open { "open" } else { "closed" };
+                format!("{}|{}|{state}", ep.addr, ep.ephemeral_label)
+            })
+            .collect()
+    }
 }
 
 async fn wait_for_shutdown() {
@@ -754,7 +1377,111 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
     let mode: NodeMode = args.mode.into();
 
-    let node = Arc::new(OfoNode::open(&data_dir, mode)?);
+    if mode.has_controller() && !cfg!(feature = "controller") {
+        return Err(
+            "This `ofod` binary was built without the `controller` feature; pass `--mode target` or rebuild with `--features controller`."
+                .into(),
+        );
+    }
+    if mode.has_target() && !cfg!(feature = "target") {
+        return Err(
+            "This `ofod` binary was built without the `target` feature; pass `--mode controller` or rebuild with `--features target`."
+                .into(),
+        );
+    }
+
+    if let Err(err) =
+        ofo_keyring::register_default_desktop_envelope("org.ofo.ofod", "secret-envelope")
+    {
+        eprintln!(
+            "ofod warning: OS keyring unavailable ({err}); falling back to owner-only 0600 storage."
+        );
+    }
+    struct KeyringNodeEnvelope(Arc<dyn ofo_keyring::SecretEnvelope>);
+    impl libofo_node::NodeKeyEnvelope for KeyringNodeEnvelope {
+        fn wrap(&self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+            self.0.wrap(plaintext)
+        }
+        fn unwrap(&self, ciphertext: &[u8]) -> Result<ofo_keyring::Zeroizing<Vec<u8>>, String> {
+            self.0.unwrap(ciphertext)
+        }
+    }
+    struct KeyringAuditTipAnchor {
+        tip: ofo_keyring::KeyringSecretSlot,
+        marker_path: std::path::PathBuf,
+        reached: std::sync::atomic::AtomicBool,
+    }
+    impl KeyringAuditTipAnchor {
+        fn mark_reached(&self) {
+            if !self.reached.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let _ = std::fs::write(&self.marker_path, b"1");
+            }
+        }
+    }
+    impl libofo_node::AuditTipAnchor for KeyringAuditTipAnchor {
+        fn load(&self) -> libofo_node::AnchorLoad {
+            match self.tip.load() {
+                ofo_keyring::SlotLoad::NotFound => {
+                    self.mark_reached();
+                    libofo_node::AnchorLoad::NotFound
+                }
+                ofo_keyring::SlotLoad::Unavailable(reason) => {
+                    libofo_node::AnchorLoad::Unavailable(reason)
+                }
+                ofo_keyring::SlotLoad::Found(bytes) => {
+                    self.mark_reached();
+                    if bytes.len() != 40 {
+                        return libofo_node::AnchorLoad::Corrupt(format!(
+                            "OS keyring audit tip has invalid length {} (expected 40)",
+                            bytes.len()
+                        ));
+                    }
+                    let mut seq_bytes = [0u8; 8];
+                    seq_bytes.copy_from_slice(&bytes[..8]);
+                    let mut hash = [0u8; 32];
+                    hash.copy_from_slice(&bytes[8..40]);
+                    libofo_node::AnchorLoad::Found(libofo_node::AuditTipAnchorState {
+                        tip_seq: u64::from_be_bytes(seq_bytes),
+                        tip_hash: hash,
+                    })
+                }
+            }
+        }
+        fn store(
+            &self,
+            state: &libofo_node::AuditTipAnchorState,
+        ) -> Result<(), libofo_node::NodeError> {
+            let mut buf = [0u8; 40];
+            buf[..8].copy_from_slice(&state.tip_seq.to_be_bytes());
+            buf[8..40].copy_from_slice(&state.tip_hash);
+            self.tip
+                .store(&buf)
+                .map_err(libofo_node::NodeError::AuditAnchorUnavailable)?;
+            self.mark_reached();
+            Ok(())
+        }
+        fn is_persistent(&self) -> bool {
+            self.reached.load(std::sync::atomic::Ordering::SeqCst) || self.marker_path.exists()
+        }
+    }
+    let node_envelope: Option<Arc<dyn libofo_node::NodeKeyEnvelope>> =
+        ofo_keyring::default_envelope()
+            .map(|e| Arc::new(KeyringNodeEnvelope(e)) as Arc<dyn libofo_node::NodeKeyEnvelope>);
+    // Desktop always uses the node-scoped OS keyring anchor (no file fallback).
+    let marker_path = data_dir.join("audit.anchor.enabled");
+    let anchor_for_node: libofo_node::AuditAnchorFactory = Box::new(move |display_id: &str| {
+        Arc::new(KeyringAuditTipAnchor {
+            tip: ofo_keyring::KeyringSecretSlot::for_node_audit_tip("org.ofo.ofod", display_id),
+            marker_path,
+            reached: std::sync::atomic::AtomicBool::new(false),
+        }) as Arc<dyn libofo_node::AuditTipAnchor>
+    });
+    let node = Arc::new(OfoNode::open_with_envelope_and_anchor_for_node(
+        &data_dir,
+        mode,
+        node_envelope,
+        Some(anchor_for_node),
+    )?);
     let display_id = node.identity().display_id().to_owned();
 
     let local_auth: Arc<dyn libofo_node::FreshLocalAuth> = if args.dev_same_uid_auth {
@@ -777,52 +1504,310 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 None
             }
         };
+        #[cfg(feature = "bluer")]
+        ble::spawn_ble_scanner(Arc::clone(&warm), shutdown_rx.clone());
         (Some(warm), Some(neg), browser)
     } else {
         (None, None, None)
     };
 
-    let discovery_observer = Arc::new(OfodDiscoveryObserver::default());
-    let engine = if mode.has_target() {
-        Some(build_local_target_engine(&node))
+    let discovery_observer = Arc::new(OfodDiscoveryObserver {
+        listening_port: std::sync::Mutex::new(None),
+        advertiser: std::sync::Mutex::new(None),
+        warm_cache: warm_cache.clone(),
+    });
+    #[cfg(feature = "target")]
+    let (otp_store, engine) = if mode.has_target() {
+        let store = Arc::new(ofo_keyring::open_secret_store(&data_dir).map_err(NodeError::Ipc)?);
+        let eng = build_local_target_engine(&node, &store);
+        (Some(store), Some(eng))
     } else {
-        None
+        (None, None)
     };
     let handler = Arc::new(OfodCommandHandler::new(
         Arc::clone(&node),
+        #[cfg(feature = "target")]
         engine,
-        warm_cache,
-        negative_cache,
+        warm_cache.clone(),
+        negative_cache.clone(),
     ));
+    #[cfg(feature = "target")]
     handler.sync_policy_from_db();
 
     let (runtime, pairing_coord): (Arc<dyn NodeRuntime>, Option<Arc<PairingCoordinator>>) =
         if mode.has_target() {
             let coord = Arc::new(PairingCoordinator::new(Arc::clone(&node)));
-            let rt = Arc::new(
-                OfoNodeRuntime::builder(node)
-                    .with_command_handler(handler)
-                    .with_pairing_handler(Arc::clone(&coord) as _)
-                    .with_local_auth(local_auth)
-                    .with_discovery_observer(Arc::clone(&discovery_observer) as _)
-                    .build(),
-            );
+            let inner = OfoNodeRuntime::builder(node)
+                .with_command_handler(handler)
+                .with_pairing_handler(Arc::clone(&coord) as _)
+                .with_local_auth(local_auth)
+                .with_discovery_observer(Arc::clone(&discovery_observer) as _)
+                .build();
+            let rt: Arc<dyn NodeRuntime> = Arc::new(OfodRuntime {
+                inner,
+                #[cfg(feature = "target")]
+                otp_store,
+                warm_cache,
+                negative_cache,
+                discovery_observer: Some(Arc::clone(&discovery_observer)),
+            });
             (rt, Some(coord))
         } else {
-            let rt = Arc::new(
-                OfoNodeRuntime::builder(node)
-                    .with_command_handler(handler)
-                    .with_local_auth(local_auth)
-                    .build(),
-            );
+            let inner = OfoNodeRuntime::builder(node)
+                .with_command_handler(handler)
+                .with_local_auth(local_auth)
+                .build();
+            let rt: Arc<dyn NodeRuntime> = Arc::new(OfodRuntime {
+                inner,
+                #[cfg(feature = "target")]
+                otp_store: None,
+                warm_cache,
+                negative_cache,
+                discovery_observer: None,
+            });
             (rt, None)
         };
 
-    let control_path = data_dir.join(CONTROL_SOCK_NAME);
-    let admin_path = data_dir.join(ADMIN_SOCK_NAME);
+    let ipc_paths = resolve_ipc_socket_paths()?;
+    let control_path = ipc_paths.control;
+    let admin_path = ipc_paths.admin;
 
     let control_server = ControlServer::bind(&control_path, Arc::clone(&runtime))?;
-    let admin_server = AdminServer::bind(&admin_path, Arc::clone(&runtime))?;
+    #[cfg(feature = "voice-sherpa")]
+    let mut voice_configure_cb: Option<(bool, libofo_node::VoiceConfigureCallback)> = None;
+    #[cfg(feature = "voice")]
+    let control_server = if mode.has_controller() {
+        let vc = Arc::new(tokio::sync::Mutex::new(libofo_node::VoiceController::new(
+            true,
+            Arc::new(libofo_node::BoottimeClockSource),
+        )));
+        #[cfg(feature = "voice-sherpa")]
+        let (control_server, mic_capture_for_watchdog) = {
+            let srv = control_server.with_voice(Arc::clone(&vc));
+            let slots = srv.voice_slots();
+            let mic_slot: Arc<std::sync::RwLock<Option<Arc<voice::CpalMicCapture>>>> =
+                Arc::new(std::sync::RwLock::new(None));
+
+            fn load_sherpa_into_slots(
+                models_root: &Path,
+                runtime: &Arc<dyn NodeRuntime>,
+                vc: &Arc<tokio::sync::Mutex<libofo_node::VoiceController>>,
+                slots: &libofo_node::ControlVoiceSlots,
+                mic_slot: &Arc<std::sync::RwLock<Option<Arc<voice::CpalMicCapture>>>>,
+                rt_handle: tokio::runtime::Handle,
+            ) -> Result<String, String> {
+                let node_id = *runtime.node().identity().node_id();
+                let display_name = runtime.node().identity().display_id().to_owned();
+                let extra_hotwords: Vec<String> = runtime
+                    .node()
+                    .controller_db()
+                    .map(|db| {
+                        let mut names: Vec<String> = db
+                            .list_peers(false)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|p| p.name)
+                            .collect();
+                        names.extend(
+                            db.list_aliases()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|a| a.alias),
+                        );
+                        names
+                    })
+                    .unwrap_or_default();
+                let proc_impl = voice::SherpaVoiceStopProcessor::load(
+                    models_root,
+                    Arc::clone(runtime),
+                    node_id,
+                    display_name,
+                    extra_hotwords,
+                    runtime.node().settings().voice_num_threads as usize,
+                )?;
+                let vad = proc_impl.vad();
+                let proc_arc: Arc<dyn libofo_node::VoiceStopProcessor> = Arc::new(proc_impl);
+                let mic = Arc::new(
+                    voice::CpalMicCapture::new().with_auto_stop(vad, Arc::clone(&proc_arc)),
+                );
+                struct OfodWakeWordHook {
+                    models_root: PathBuf,
+                    voice: Arc<tokio::sync::Mutex<libofo_node::VoiceController>>,
+                    mic: Arc<voice::CpalMicCapture>,
+                    kws_enabled: Arc<std::sync::atomic::AtomicBool>,
+                    kws_paused: Arc<std::sync::atomic::AtomicBool>,
+                    listener: std::sync::Mutex<Option<voice::KwsListenerHandle>>,
+                    rt_handle: tokio::runtime::Handle,
+                }
+                impl libofo_node::VoiceWakeWordHook for OfodWakeWordHook {
+                    fn set_wake_word(
+                        &self,
+                        enabled: bool,
+                        wake_phrase: &str,
+                    ) -> Result<bool, String> {
+                        use std::sync::atomic::Ordering;
+                        self.kws_enabled.store(enabled, Ordering::SeqCst);
+                        if !enabled {
+                            if let Ok(mut slot) = self.listener.lock()
+                                && let Some(h) = slot.take()
+                            {
+                                h.stop();
+                            }
+                            return Ok(false);
+                        }
+                        let phrase = if wake_phrase.trim().is_empty() {
+                            ofo_voice::DEFAULT_WAKE_PHRASE
+                        } else {
+                            wake_phrase.trim()
+                        };
+                        let vc = Arc::clone(&self.voice);
+                        let mic = Arc::clone(&self.mic);
+                        let rt = self.rt_handle.clone();
+                        let handle = voice::SherpaVoiceStopProcessor::start_stt_kws_listener(
+                            &self.models_root,
+                            phrase,
+                            Arc::clone(&self.kws_enabled),
+                            Arc::clone(&self.kws_paused),
+                            10,
+                            move || {
+                                let vc = Arc::clone(&vc);
+                                let mic = Arc::clone(&mic);
+                                rt.spawn(async move {
+                                    if libofo_node::VoiceCaptureHook::start(
+                                        &*mic,
+                                        0,
+                                        Arc::clone(&vc),
+                                    )
+                                    .is_ok()
+                                    {
+                                        vc.lock().await.emit_wake_detected();
+                                    }
+                                });
+                            },
+                        )?;
+                        if let Ok(mut slot) = self.listener.lock()
+                            && let Some(old) = slot.replace(handle)
+                        {
+                            old.stop();
+                        }
+                        Ok(true)
+                    }
+                }
+                let wake_hook: Arc<dyn libofo_node::VoiceWakeWordHook> =
+                    Arc::new(OfodWakeWordHook {
+                        models_root: models_root.to_path_buf(),
+                        voice: Arc::clone(vc),
+                        mic: Arc::clone(&mic),
+                        kws_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                        kws_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                        listener: std::sync::Mutex::new(None),
+                        rt_handle,
+                    });
+                if let Ok(mut s) = slots.processor.write() {
+                    *s = Some(proc_arc);
+                }
+                if let Ok(mut s) = slots.capture.write() {
+                    *s = Some(Arc::clone(&mic) as _);
+                }
+                if let Ok(mut s) = slots.wake_hook.write() {
+                    *s = Some(wake_hook);
+                }
+                if let Ok(mut s) = mic_slot.write()
+                    && let Some(old) = s.replace(mic)
+                {
+                    old.stop_any();
+                }
+                Ok("Voice models verified and loaded.".to_owned())
+            }
+
+            let rt_handle = tokio::runtime::Handle::current();
+            let mut initial_configured = false;
+            if let Some(models_root) = &args.models_root {
+                match load_sherpa_into_slots(
+                    models_root,
+                    &runtime,
+                    &vc,
+                    &slots,
+                    &mic_slot,
+                    rt_handle.clone(),
+                ) {
+                    Ok(_) => initial_configured = true,
+                    Err(err) => {
+                        eprintln!(
+                            "ofod warning: voice models/STT unavailable ({err}); voice.start will fail closed."
+                        );
+                    }
+                }
+            } else {
+                eprintln!(
+                    "ofod warning: --models-root not provided; voice.start will fail closed until configured."
+                );
+            }
+
+            let cb_runtime = Arc::clone(&runtime);
+            let cb_vc = Arc::clone(&vc);
+            let cb_slots = slots;
+            let cb_mic = Arc::clone(&mic_slot);
+            voice_configure_cb = Some((
+                initial_configured,
+                Arc::new(move |models_root: &Path| {
+                    if !models_root.is_dir() {
+                        return Err("Voice models directory was not found.".to_owned());
+                    }
+                    load_sherpa_into_slots(
+                        models_root,
+                        &cb_runtime,
+                        &cb_vc,
+                        &cb_slots,
+                        &cb_mic,
+                        rt_handle.clone(),
+                    )
+                }),
+            ));
+            (srv, mic_slot)
+        };
+        #[cfg(not(feature = "voice-sherpa"))]
+        let control_server = control_server.with_voice(Arc::clone(&vc));
+        let vc_watchdog = Arc::clone(&vc);
+        let mut watchdog_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    changed = watchdog_shutdown.changed() => {
+                        if changed.is_err() || *watchdog_shutdown.borrow() {
+                            #[cfg(feature = "voice-sherpa")]
+                            if let Some(mic) = mic_capture_for_watchdog.read().ok().and_then(|g| g.clone()) {
+                                mic.stop_any();
+                            }
+                            break;
+                        }
+                    }
+                    _ = tick.tick() => {
+                        let timed_out = vc_watchdog.lock().await.check_timeout();
+                        #[cfg(feature = "voice-sherpa")]
+                        if timed_out
+                            && let Some(mic) = mic_capture_for_watchdog.read().ok().and_then(|g| g.clone())
+                        {
+                            mic.stop_any();
+                        }
+                        #[cfg(not(feature = "voice-sherpa"))]
+                        let _ = timed_out;
+                    }
+                }
+            }
+        });
+        control_server
+    } else {
+        control_server
+    };
+    #[allow(unused_mut)]
+    let mut admin_server = AdminServer::bind(&admin_path, Arc::clone(&runtime))?;
+    #[cfg(feature = "voice-sherpa")]
+    if let Some((initial_configured, cb)) = voice_configure_cb {
+        admin_server = admin_server.with_voice_configure(initial_configured, cb);
+    }
 
     let pairing_coord_for_mdns = pairing_coord.clone();
     let tcp_listener = if runtime.node().can_bind_target_listener() {
@@ -853,6 +1838,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|db| db.node_state().ok())
             .map(|s| s.visibility)
             .unwrap_or(Visibility::Discoverable);
+        #[cfg(feature = "bluer")]
+        if initial_visibility == Visibility::Discoverable {
+            ble::spawn_ble_advertiser(listener.local_addr(), shutdown_rx.clone());
+        }
         match MdnsAdvertiser::new(runtime.node(), listening_port, initial_visibility) {
             Ok(adv) => {
                 let adv = Arc::new(adv);
@@ -904,7 +1893,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
     match tcp_addr {
         Some(addr) => eprintln!(
-            "ofod ready (node {display_id}, mode {:?}, lan: {addr}, control: {}, admin: {})",
+            "ofod ready (node: {display_id}, mode: {:?}, lan: {addr}, control: {}, admin: {})",
             mode,
             control_path.display(),
             admin_path.display()
@@ -943,7 +1932,7 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "controller", feature = "target"))]
 mod tests {
     use super::*;
     use libofo_node::{DiscoveredEndpoint, PairedControllerRecord, PeerRecord};
@@ -1012,6 +2001,8 @@ mod tests {
                 static_pubkey: *tgt_node.identity().public_key(),
                 paired_at_unix_ms: 1_798_156_800_000,
                 revoked: false,
+                version: String::new(),
+                platform: String::new(),
             })
             .unwrap();
         let tdb = tgt_node.target_db().unwrap();
@@ -1022,6 +2013,8 @@ mod tests {
             static_pubkey: *ctrl_node.identity().public_key(),
             paired_at_unix_ms: 1_798_156_800_000,
             revoked: false,
+            version: String::new(),
+            platform: String::new(),
         })
         .unwrap();
         tdb.set_controller_grant(
@@ -1032,7 +2025,8 @@ mod tests {
         )
         .unwrap();
 
-        let tgt_engine = build_local_target_engine(&tgt_node);
+        let otp_store = Arc::new(SecretStore::open(&tgt_dir.0).unwrap());
+        let tgt_engine = build_local_target_engine(&tgt_node, &otp_store);
         let tgt_handler = Arc::new(OfodCommandHandler::new(
             Arc::clone(&tgt_node),
             Some(tgt_engine),

@@ -424,7 +424,7 @@ async fn qr_xxpsk3_pairs_without_downgrade_and_blocks_wrong_key_or_wrong_psk() {
     // 1. Arm QR Pairing Mode on real Target and round-trip QR JSON payload.
     let (info, _) = coord.arm_window(HandshakePattern::XxPsk3, 90).unwrap();
     let qr_json = info.qr_payload.expect("qr mode must return QR JSON");
-    let scanned_qr = QrPairingPayload::decode_json(&qr_json).unwrap();
+    let scanned_qr = QrPairingPayload::decode_compact(&qr_json).unwrap();
 
     // 2. MITM intercepts connection on `mitm_addr` (even armed in XXpsk3): Controller verifies `s_T`
     //    after Msg 2 and aborts BEFORE sending Msg 3!
@@ -475,7 +475,7 @@ async fn qr_xxpsk3_pairs_without_downgrade_and_blocks_wrong_key_or_wrong_psk() {
 
     // 4. Re-arm fresh QR on real Target -> honest `pair_with_qr` succeeds and enables `Noise_IK`!
     let (info2, _) = coord.arm_window(HandshakePattern::XxPsk3, 90).unwrap();
-    let valid_qr = QrPairingPayload::decode_json(&info2.qr_payload.unwrap()).unwrap();
+    let valid_qr = QrPairingPayload::decode_compact(&info2.qr_payload.unwrap()).unwrap();
     let outcome = pair_with_qr(&ctrl_node, &valid_qr, None, "studio-desktop")
         .await
         .unwrap();

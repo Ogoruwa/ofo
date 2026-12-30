@@ -4,12 +4,37 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["controller", "target"]
+controller = ["dep:ofo-controller"]
+target = ["dep:ofo-target"]
+voice = ["libofo_node/voice"]
+voice-sherpa = [
+    "controller",
+    "voice",
+    "dep:getrandom",
+    "dep:ofo-voice",
+    "dep:sherpa-onnx",
+    "dep:zeroize",
+    "ofo-voice/cpal-host",
+    "libofo_node/voice-sherpa",
+]
+bluer = ["dep:bluer", "dep:futures-util", "dep:getrandom"]
+
 [dependencies]
 blake3.workspace = true
+bluer = { version = "0.17.4", features = ["rfcomm", "l2cap", "bluetoothd"], optional = true }
 clap.workspace = true
+futures-util = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
 libofo_node = { path = "../libofo_node" }
 ofo-catalog = { path = "../ofo-catalog" }
+ofo-controller = { path = "../ofo-controller", optional = true }
+ofo-keyring = { path = "../ofo-keyring" }
 ofo-proto = { path = "../ofo-proto" }
-ofo-target = { path = "../ofo-target" }
+ofo-target = { path = "../ofo-target", optional = true }
+ofo-voice = { path = "../ofo-voice", optional = true }
+sherpa-onnx = { version = "=2.0.4", default-features = false, optional = true }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "net", "sync"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "net", "sync", "time"] }
+zeroize = { workspace = true, optional = true }

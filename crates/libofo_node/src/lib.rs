@@ -3,11 +3,15 @@
 
 pub mod clock;
 pub mod db;
+pub mod display;
 pub mod error;
 pub mod identity;
 pub mod ipc;
 pub mod runtime;
+pub mod settings;
 pub mod transport;
+#[cfg(feature = "voice")]
+pub mod voice;
 
 pub use clock::{
     BoottimeClockSource, BoottimeInstant, CONFIRMATION_CHALLENGE_TTL_MS, ClockSource,
@@ -17,22 +21,35 @@ pub use clock::{
     boottime_now_ms,
 };
 pub use db::{
-    AliasRecord, AuditDb, AuditIntegrityReport, ControllerDb, GrantPolicy, NodeState, OtpRecord,
-    PairedControllerRecord, PeerEndpoint, PeerRecord, StoredAuditEntry, TargetDb, Visibility,
+    AliasRecord, AnchorLoad, AuditDb, AuditHealthState, AuditIntegrityReport, AuditTipAnchor,
+    AuditTipAnchorState, ControllerDb, EnvelopeAuditTipAnchor, GrantPolicy, NodeState, OtpRecord,
+    PairedControllerRecord, PeerEndpoint, PeerRecord, ProfileRecord, StoredAuditEntry, TargetDb,
+    Visibility,
+};
+pub use display::{
+    NODE_ID_WORD_COUNT, format_peer_label, node_id_phrase, node_id_words, short_node_id,
 };
 pub use error::NodeError;
-pub use identity::{Keystore, NodeIdentity, check_file_mode_0600, ensure_secure_dir};
+pub use identity::{
+    Keystore, NodeIdentity, NodeKeyEnvelope, check_file_mode_0600, ensure_secure_dir,
+};
+#[cfg(feature = "voice")]
+pub use ipc::ControlVoiceSlots;
 pub use ipc::{
-    ADMIN_SOCK_NAME, AdminServer, CONTROL_SOCK_NAME, ControlServer, IpcClient, admin_ops,
-    build_admin_frame,
+    ADMIN_SOCK_ENV, ADMIN_SOCK_NAME, AdminServer, CONTROL_SOCK_ENV, CONTROL_SOCK_NAME,
+    ControlServer, IpcClient, IpcSocketPaths, MAX_UNIX_SOCKET_PATH_LEN, VoiceConfigureCallback,
+    admin_ops, build_admin_frame, check_unix_socket_path_len, ensure_secure_ipc_dir,
+    resolve_ipc_socket_paths, resolve_ipc_socket_paths_from_env, verify_secure_ipc_socket,
 };
 pub use runtime::{
-    AdminMutation, BoxFuture, CommandContext, DefaultCommandHandler, DefaultPairingHandler,
-    DenyLocalAuth, DiscoveryObserver, DiscoveryStatus, FnLocalAuth, FreshLocalAuth,
-    LocalAuthContext, LocalCommandHandler, NodeLock, NodeMode, NodeRuntime, NoopDiscoveryObserver,
-    OfoNode, OfoNodeRuntime, OfoNodeRuntimeBuilder, PairingHandler, PairingSessionInfo,
-    PendingSasInfo, PolkitLocalAuth, SameUidLocalAuth,
+    AdminMutation, AuditAnchorFactory, BoxFuture, CommandContext, DefaultCommandHandler,
+    DefaultPairingHandler, DenyLocalAuth, DiscoveryObserver, DiscoveryStatus, FnLocalAuth,
+    FreshLocalAuth, LocalAuthContext, LocalCommandHandler, NodeLock, NodeMode, NodeRuntime,
+    NoopDiscoveryObserver, OfoNode, OfoNodeRuntime, OfoNodeRuntimeBuilder, OtpEnrollmentInfo,
+    PairingHandler, PairingSessionInfo, PendingSasInfo, PolkitLocalAuth, RestrictiveLocalAuth,
+    SameUidLocalAuth,
 };
+pub use settings::NodeSettings;
 pub use transport::{
     BoundPortInfo, ControllerSession, ControllerSessionConfig,
     DEFAULT_HAPPY_EYEBALLS_HEAD_START_MS, DEFAULT_HAPPY_EYEBALLS_MAX_PROBES,
@@ -47,4 +64,10 @@ pub use transport::{
     connect_ik_happy_eyeballs, dispatch_kill_resilient, is_local_or_private_ip,
     open_session_happy_eyeballs, pair_with_qr, pair_with_short_code,
     resolve_advertisable_lan_addrs, upgrade_to_noise_framed,
+};
+#[cfg(feature = "voice")]
+pub use voice::{
+    DrainedCapture, HeardDispatchedPreview, MAX_CAPTURE_DURATION_MS, VoiceCaptureHook,
+    VoiceControlEvent, VoiceController, VoiceSessionError, VoiceStopProcessor, VoiceStopResult,
+    VoiceWakeWordHook, voice_ops,
 };

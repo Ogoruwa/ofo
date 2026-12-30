@@ -15,8 +15,11 @@ use rusqlite::Connection;
 use crate::error::NodeError;
 use crate::identity::ensure_secure_dir;
 
-pub use audit::{AuditDb, AuditIntegrityReport, StoredAuditEntry};
-pub use controller::{AliasRecord, ControllerDb, PeerEndpoint, PeerRecord};
+pub use audit::{
+    AnchorLoad, AuditDb, AuditHealthState, AuditIntegrityReport, AuditTipAnchor,
+    AuditTipAnchorState, EnvelopeAuditTipAnchor, StoredAuditEntry,
+};
+pub use controller::{AliasRecord, ControllerDb, PeerEndpoint, PeerRecord, ProfileRecord};
 pub use target::{GrantPolicy, NodeState, OtpRecord, PairedControllerRecord, TargetDb, Visibility};
 
 /// Opens a SQLite database with `0600` file permissions, WAL mode, `FULL` sync, and foreign keys.

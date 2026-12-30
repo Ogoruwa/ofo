@@ -67,6 +67,48 @@ impl GrantPolicy {
             ))),
         }
     }
+
+    /// Strictness rank for comparing enabled grant levels (`Off` is always allowed).
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Run => 0,
+            Self::Confirm => 1,
+            Self::Verify => 2,
+            Self::Off => u8::MAX,
+        }
+    }
+
+    /// Minimum grant level permitted for a given `ofo_catalog::Tier`.
+    pub const fn minimum_for_tier(tier: ofo_catalog::Tier) -> Self {
+        match tier {
+            ofo_catalog::Tier::Read | ofo_catalog::Tier::Reversible | ofo_catalog::Tier::Kill => {
+                Self::Run
+            }
+            ofo_catalog::Tier::Disruptive => Self::Confirm,
+            ofo_catalog::Tier::Destructive | ofo_catalog::Tier::Privileged => Self::Verify,
+        }
+    }
+
+    /// Validates `self` against the minimum grant required for `capability`'s tier.
+    ///
+    /// Allows equal or stricter grants (`Run < Confirm < Verify`) and always allows `Off`.
+    pub fn check_minimum_for_capability(self, capability: &str) -> Result<(), NodeError> {
+        if self == Self::Off {
+            return Ok(());
+        }
+        let spec = ofo_catalog::lookup(capability).ok_or_else(|| {
+            NodeError::InvalidArgument(format!("unknown capability `{capability}`"))
+        })?;
+        let min = Self::minimum_for_tier(spec.tier);
+        if self.rank() < min.rank() {
+            return Err(NodeError::InvalidArgument(format!(
+                "policy `{}` is too permissive for `{capability}` (minimum allowed: `{}`)",
+                self.as_str(),
+                min.as_str()
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +119,8 @@ pub struct PairedControllerRecord {
     pub static_pubkey: [u8; 32],
     pub paired_at_unix_ms: u64,
     pub revoked: bool,
+    pub version: String,
+    pub platform: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +129,7 @@ pub struct ControllerGrantRecord {
     pub capability: String,
     pub policy: GrantPolicy,
     pub granted_at_unix_ms: u64,
+    pub label: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -126,13 +171,16 @@ impl TargetDb {
                 name TEXT NOT NULL DEFAULT '',
                 static_pubkey BLOB NOT NULL,
                 paired_at_unix_ms INTEGER NOT NULL,
-                revoked INTEGER NOT NULL DEFAULT 0
+                revoked INTEGER NOT NULL DEFAULT 0,
+                version TEXT NOT NULL DEFAULT '',
+                platform TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS controller_grants (
                 controller_node_id BLOB NOT NULL,
                 capability TEXT NOT NULL,
                 policy TEXT NOT NULL,
                 granted_at_unix_ms INTEGER NOT NULL,
+                label TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (controller_node_id, capability)
             );
             CREATE TABLE IF NOT EXISTS ik_seen_counters (
@@ -156,6 +204,23 @@ impl TargetDb {
             INSERT OR IGNORE INTO node_state (id, visibility, killed, killed_at_boottime_ms)
             VALUES (1, 'discoverable', 0, NULL);",
         )?;
+        // Migrate existing databases that predate version/platform columns.
+        let _ = conn.execute(
+            "ALTER TABLE paired_controllers ADD COLUMN version TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE paired_controllers ADD COLUMN platform TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE controller_grants ADD COLUMN label TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE paired_controllers ADD COLUMN last_seen_unix_ms INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -166,16 +231,27 @@ impl TargetDb {
         &self,
         record: &PairedControllerRecord,
     ) -> Result<(), NodeError> {
-        let conn = self.conn.lock().expect("target.db mutex poisoned");
-        conn.execute(
+        let mut conn = self.conn.lock().expect("target.db mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Rows revoked by older builds may still have grants: never revive them.
+        tx.execute(
+            "DELETE FROM controller_grants WHERE controller_node_id IN
+                (SELECT controller_node_id FROM paired_controllers
+                 WHERE controller_node_id = ?1 AND revoked = 1)",
+            params![record.controller_node_id.as_slice()],
+        )?;
+        tx.execute(
             "INSERT INTO paired_controllers
-                (controller_node_id, display_id, name, static_pubkey, paired_at_unix_ms, revoked)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                (controller_node_id, display_id, name, static_pubkey, paired_at_unix_ms, revoked, version, platform)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(controller_node_id) DO UPDATE SET
                 display_id = excluded.display_id,
                 name = excluded.name,
                 static_pubkey = excluded.static_pubkey,
-                revoked = excluded.revoked",
+                paired_at_unix_ms = excluded.paired_at_unix_ms,
+                revoked = excluded.revoked,
+                version = CASE WHEN excluded.version != '' THEN excluded.version ELSE paired_controllers.version END,
+                platform = CASE WHEN excluded.platform != '' THEN excluded.platform ELSE paired_controllers.platform END",
             params![
                 record.controller_node_id.as_slice(),
                 record.display_id,
@@ -183,8 +259,11 @@ impl TargetDb {
                 record.static_pubkey.as_slice(),
                 i64::try_from(record.paired_at_unix_ms).unwrap_or(i64::MAX),
                 i32::from(record.revoked),
+                record.version,
+                record.platform,
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -196,7 +275,7 @@ impl TargetDb {
         let conn = self.conn.lock().expect("target.db mutex poisoned");
         let row = conn
             .query_row(
-                "SELECT controller_node_id, display_id, name, static_pubkey, paired_at_unix_ms, revoked
+                "SELECT controller_node_id, display_id, name, static_pubkey, paired_at_unix_ms, revoked, version, platform
                  FROM paired_controllers WHERE controller_node_id = ?1",
                 params![controller_node_id.as_slice()],
                 |row| {
@@ -206,20 +285,26 @@ impl TargetDb {
                     let pk: Vec<u8> = row.get(3)?;
                     let paired_at: i64 = row.get(4)?;
                     let revoked: i32 = row.get(5)?;
-                    Ok((cid, display_id, name, pk, paired_at, revoked))
+                    let version: String = row.get(6)?;
+                    let platform: String = row.get(7)?;
+                    Ok((cid, display_id, name, pk, paired_at, revoked, version, platform))
                 },
             )
             .optional()?;
-        row.map(|(cid, display_id, name, pk, paired_at, revoked)| {
-            Ok(PairedControllerRecord {
-                controller_node_id: blob_to_32(&cid, "paired_controllers.controller_node_id")?,
-                display_id,
-                name,
-                static_pubkey: blob_to_32(&pk, "paired_controllers.static_pubkey")?,
-                paired_at_unix_ms: u64::try_from(paired_at).unwrap_or(0),
-                revoked: revoked != 0,
-            })
-        })
+        row.map(
+            |(cid, display_id, name, pk, paired_at, revoked, version, platform)| {
+                Ok(PairedControllerRecord {
+                    controller_node_id: blob_to_32(&cid, "paired_controllers.controller_node_id")?,
+                    display_id,
+                    name,
+                    static_pubkey: blob_to_32(&pk, "paired_controllers.static_pubkey")?,
+                    paired_at_unix_ms: u64::try_from(paired_at).unwrap_or(0),
+                    revoked: revoked != 0,
+                    version,
+                    platform,
+                })
+            },
+        )
         .transpose()
     }
 
@@ -229,10 +314,10 @@ impl TargetDb {
     ) -> Result<Vec<PairedControllerRecord>, NodeError> {
         let conn = self.conn.lock().expect("target.db mutex poisoned");
         let sql = if include_revoked {
-            "SELECT controller_node_id, display_id, name, static_pubkey, paired_at_unix_ms, revoked
+            "SELECT controller_node_id, display_id, name, static_pubkey, paired_at_unix_ms, revoked, version, platform
              FROM paired_controllers ORDER BY name ASC, display_id ASC"
         } else {
-            "SELECT controller_node_id, display_id, name, static_pubkey, paired_at_unix_ms, revoked
+            "SELECT controller_node_id, display_id, name, static_pubkey, paired_at_unix_ms, revoked, version, platform
              FROM paired_controllers WHERE revoked = 0 ORDER BY name ASC, display_id ASC"
         };
         let mut stmt = conn.prepare(sql)?;
@@ -243,11 +328,15 @@ impl TargetDb {
             let pk: Vec<u8> = row.get(3)?;
             let paired_at: i64 = row.get(4)?;
             let revoked: i32 = row.get(5)?;
-            Ok((cid, display_id, name, pk, paired_at, revoked))
+            let version: String = row.get(6)?;
+            let platform: String = row.get(7)?;
+            Ok((
+                cid, display_id, name, pk, paired_at, revoked, version, platform,
+            ))
         })?;
         let mut out = Vec::new();
         for item in rows {
-            let (cid, display_id, name, pk, paired_at, revoked) = item?;
+            let (cid, display_id, name, pk, paired_at, revoked, version, platform) = item?;
             out.push(PairedControllerRecord {
                 controller_node_id: blob_to_32(&cid, "paired_controllers.controller_node_id")?,
                 display_id,
@@ -255,16 +344,78 @@ impl TargetDb {
                 static_pubkey: blob_to_32(&pk, "paired_controllers.static_pubkey")?,
                 paired_at_unix_ms: u64::try_from(paired_at).unwrap_or(0),
                 revoked: revoked != 0,
+                version,
+                platform,
             });
         }
         Ok(out)
     }
 
-    pub fn revoke_controller_by_display_id(&self, display_id: &str) -> Result<bool, NodeError> {
+    /// Updates `last_seen_unix_ms` when an authenticated Controller sends a frame.
+    pub fn touch_controller_last_seen(
+        &self,
+        controller_node_id: &[u8; 32],
+        unix_ms: u64,
+    ) -> Result<(), NodeError> {
         let conn = self.conn.lock().expect("target.db mutex poisoned");
-        let changed = conn.execute(
+        conn.execute(
+            "UPDATE paired_controllers SET last_seen_unix_ms = ?2 WHERE controller_node_id = ?1",
+            params![
+                controller_node_id.as_slice(),
+                i64::try_from(unix_ms).unwrap_or(i64::MAX),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Reads the latest `last_seen_unix_ms` map (`controller_node_id -> unix_ms`).
+    pub fn controller_last_seen_map(
+        &self,
+    ) -> Result<std::collections::HashMap<[u8; 32], u64>, NodeError> {
+        let conn = self.conn.lock().expect("target.db mutex poisoned");
+        let mut stmt =
+            conn.prepare("SELECT controller_node_id, last_seen_unix_ms FROM paired_controllers")?;
+        let rows = stmt.query_map([], |row| {
+            let cid: Vec<u8> = row.get(0)?;
+            let ts: i64 = row.get(1)?;
+            Ok((cid, ts))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for item in rows {
+            let (cid, ts) = item?;
+            if let Ok(id) = blob_to_32(&cid, "paired_controllers.controller_node_id") {
+                out.insert(id, u64::try_from(ts).unwrap_or(0));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn revoke_controller_by_display_id(&self, display_id: &str) -> Result<bool, NodeError> {
+        let mut conn = self.conn.lock().expect("target.db mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM controller_grants WHERE controller_node_id IN
+                (SELECT controller_node_id FROM paired_controllers WHERE display_id = ?1)",
+            params![display_id],
+        )?;
+        let changed = tx.execute(
             "UPDATE paired_controllers SET revoked = 1 WHERE display_id = ?1",
             params![display_id],
+        )?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    /// Updates the display name of an active paired Controller by `display_id`. Returns `true` if a row changed.
+    pub fn rename_controller_by_display_id(
+        &self,
+        display_id: &str,
+        name: &str,
+    ) -> Result<bool, NodeError> {
+        let conn = self.conn.lock().expect("target.db mutex poisoned");
+        let changed = conn.execute(
+            "UPDATE paired_controllers SET name = ?2 WHERE display_id = ?1 AND revoked = 0",
+            params![display_id, name],
         )?;
         Ok(changed > 0)
     }
@@ -288,6 +439,9 @@ impl TargetDb {
     }
 
     /// Sets or updates a capability policy grant for a specific Controller.
+    ///
+    /// Rejects grants weaker than the capability's tier minimum (`Run < Confirm < Verify`);
+    /// `Off` is always permitted.
     pub fn set_controller_grant(
         &self,
         controller_node_id: &[u8; 32],
@@ -295,18 +449,40 @@ impl TargetDb {
         policy: GrantPolicy,
         granted_at_unix_ms: u64,
     ) -> Result<(), NodeError> {
+        self.set_controller_grant_with_label(
+            controller_node_id,
+            capability,
+            policy,
+            granted_at_unix_ms,
+            "",
+        )
+    }
+
+    /// Same as [`Self::set_controller_grant`], also storing an optional human-readable label.
+    pub fn set_controller_grant_with_label(
+        &self,
+        controller_node_id: &[u8; 32],
+        capability: &str,
+        policy: GrantPolicy,
+        granted_at_unix_ms: u64,
+        label: &str,
+    ) -> Result<(), NodeError> {
+        policy.check_minimum_for_capability(capability)?;
         let conn = self.conn.lock().expect("target.db mutex poisoned");
+        let trimmed_label = label.trim();
         conn.execute(
-            "INSERT INTO controller_grants (controller_node_id, capability, policy, granted_at_unix_ms)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO controller_grants (controller_node_id, capability, policy, granted_at_unix_ms, label)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(controller_node_id, capability) DO UPDATE SET
                 policy = excluded.policy,
-                granted_at_unix_ms = excluded.granted_at_unix_ms",
+                granted_at_unix_ms = excluded.granted_at_unix_ms,
+                label = CASE WHEN excluded.label != '' THEN excluded.label ELSE controller_grants.label END",
             params![
                 controller_node_id.as_slice(),
                 capability,
                 policy.as_str(),
                 i64::try_from(granted_at_unix_ms).unwrap_or(i64::MAX),
+                trimmed_label,
             ],
         )?;
         Ok(())
@@ -339,7 +515,7 @@ impl TargetDb {
         let mut out = Vec::new();
         if let Some(cid) = controller_node_id {
             let mut stmt = conn.prepare(
-                "SELECT controller_node_id, capability, policy, granted_at_unix_ms
+                "SELECT controller_node_id, capability, policy, granted_at_unix_ms, label
                  FROM controller_grants WHERE controller_node_id = ?1
                  ORDER BY capability ASC",
             )?;
@@ -348,20 +524,22 @@ impl TargetDb {
                 let cap: String = row.get(1)?;
                 let pol: String = row.get(2)?;
                 let ts: i64 = row.get(3)?;
-                Ok((id, cap, pol, ts))
+                let label: String = row.get(4)?;
+                Ok((id, cap, pol, ts, label))
             })?;
             for item in rows {
-                let (id, cap, pol, ts) = item?;
+                let (id, cap, pol, ts, label) = item?;
                 out.push(ControllerGrantRecord {
                     controller_node_id: blob_to_32(&id, "controller_grants.controller_node_id")?,
                     capability: cap,
                     policy: GrantPolicy::parse(&pol)?,
                     granted_at_unix_ms: u64::try_from(ts).unwrap_or(0),
+                    label,
                 });
             }
         } else {
             let mut stmt = conn.prepare(
-                "SELECT controller_node_id, capability, policy, granted_at_unix_ms
+                "SELECT controller_node_id, capability, policy, granted_at_unix_ms, label
                  FROM controller_grants
                  ORDER BY controller_node_id ASC, capability ASC",
             )?;
@@ -370,15 +548,17 @@ impl TargetDb {
                 let cap: String = row.get(1)?;
                 let pol: String = row.get(2)?;
                 let ts: i64 = row.get(3)?;
-                Ok((id, cap, pol, ts))
+                let label: String = row.get(4)?;
+                Ok((id, cap, pol, ts, label))
             })?;
             for item in rows {
-                let (id, cap, pol, ts) = item?;
+                let (id, cap, pol, ts, label) = item?;
                 out.push(ControllerGrantRecord {
                     controller_node_id: blob_to_32(&id, "controller_grants.controller_node_id")?,
                     capability: cap,
                     policy: GrantPolicy::parse(&pol)?,
                     granted_at_unix_ms: u64::try_from(ts).unwrap_or(0),
+                    label,
                 });
             }
         }

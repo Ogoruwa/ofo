@@ -16,6 +16,8 @@ pub struct PeerRecord {
     pub static_pubkey: [u8; 32],
     pub paired_at_unix_ms: u64,
     pub revoked: bool,
+    pub version: String,
+    pub platform: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +34,19 @@ pub struct AliasRecord {
     pub capability: String,
     pub args_json: String,
     pub created_at_unix_ms: u64,
+}
+
+/// Local Controller profile persisted in `controller.db`.
+///
+/// `role` is strictly one of `owner`, `member`, or `guest`. Elevating to or mutating an
+/// active `owner` profile requires a fresh local OS unlock before calling these methods.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileRecord {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub created_at_unix_ms: u64,
+    pub active: bool,
 }
 
 /// Controller-side SQLite store (`controller.db`).
@@ -56,7 +71,9 @@ impl ControllerDb {
                 name TEXT NOT NULL DEFAULT '',
                 static_pubkey BLOB NOT NULL,
                 paired_at_unix_ms INTEGER NOT NULL,
-                revoked INTEGER NOT NULL DEFAULT 0
+                revoked INTEGER NOT NULL DEFAULT 0,
+                version TEXT NOT NULL DEFAULT '',
+                platform TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS peer_endpoints (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -75,8 +92,34 @@ impl ControllerDb {
                 capability TEXT NOT NULL,
                 args_json TEXT NOT NULL DEFAULT '{}',
                 created_at_unix_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS profiles (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                created_at_unix_ms INTEGER NOT NULL,
+                active INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS profiles_single_active
+                ON profiles(active) WHERE active = 1;
+            CREATE TABLE IF NOT EXISTS controller_meta (
+                key TEXT PRIMARY KEY,
+                value BLOB NOT NULL
             );",
         )?;
+        // Migrate existing databases that predate version/platform columns.
+        let _ = conn.execute(
+            "ALTER TABLE peers ADD COLUMN version TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE peers ADD COLUMN platform TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE peers ADD COLUMN last_seen_unix_ms INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -86,13 +129,16 @@ impl ControllerDb {
     pub fn upsert_peer(&self, peer: &PeerRecord) -> Result<(), NodeError> {
         let conn = self.conn.lock().expect("controller.db mutex poisoned");
         conn.execute(
-            "INSERT INTO peers (node_id, display_id, name, static_pubkey, paired_at_unix_ms, revoked)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO peers (node_id, display_id, name, static_pubkey, paired_at_unix_ms, revoked, version, platform)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(node_id) DO UPDATE SET
                 display_id = excluded.display_id,
                 name = excluded.name,
                 static_pubkey = excluded.static_pubkey,
-                revoked = excluded.revoked",
+                paired_at_unix_ms = excluded.paired_at_unix_ms,
+                revoked = excluded.revoked,
+                version = CASE WHEN excluded.version != '' THEN excluded.version ELSE peers.version END,
+                platform = CASE WHEN excluded.platform != '' THEN excluded.platform ELSE peers.platform END",
             params![
                 peer.node_id.as_slice(),
                 peer.display_id,
@@ -100,6 +146,8 @@ impl ControllerDb {
                 peer.static_pubkey.as_slice(),
                 i64::try_from(peer.paired_at_unix_ms).unwrap_or(i64::MAX),
                 i32::from(peer.revoked),
+                peer.version,
+                peer.platform,
             ],
         )?;
         Ok(())
@@ -110,7 +158,7 @@ impl ControllerDb {
         let conn = self.conn.lock().expect("controller.db mutex poisoned");
         let row = conn
             .query_row(
-                "SELECT node_id, display_id, name, static_pubkey, paired_at_unix_ms, revoked
+                "SELECT node_id, display_id, name, static_pubkey, paired_at_unix_ms, revoked, version, platform
                  FROM peers WHERE node_id = ?1",
                 params![node_id.as_slice()],
                 |row| {
@@ -120,20 +168,26 @@ impl ControllerDb {
                     let pk: Vec<u8> = row.get(3)?;
                     let paired_at: i64 = row.get(4)?;
                     let revoked: i32 = row.get(5)?;
-                    Ok((nid, display_id, name, pk, paired_at, revoked))
+                    let version: String = row.get(6)?;
+                    let platform: String = row.get(7)?;
+                    Ok((nid, display_id, name, pk, paired_at, revoked, version, platform))
                 },
             )
             .optional()?;
-        row.map(|(nid, display_id, name, pk, paired_at, revoked)| {
-            Ok(PeerRecord {
-                node_id: blob_to_32(&nid, "peers.node_id")?,
-                display_id,
-                name,
-                static_pubkey: blob_to_32(&pk, "peers.static_pubkey")?,
-                paired_at_unix_ms: u64::try_from(paired_at).unwrap_or(0),
-                revoked: revoked != 0,
-            })
-        })
+        row.map(
+            |(nid, display_id, name, pk, paired_at, revoked, version, platform)| {
+                Ok(PeerRecord {
+                    node_id: blob_to_32(&nid, "peers.node_id")?,
+                    display_id,
+                    name,
+                    static_pubkey: blob_to_32(&pk, "peers.static_pubkey")?,
+                    paired_at_unix_ms: u64::try_from(paired_at).unwrap_or(0),
+                    revoked: revoked != 0,
+                    version,
+                    platform,
+                })
+            },
+        )
         .transpose()
     }
 
@@ -141,10 +195,10 @@ impl ControllerDb {
     pub fn list_peers(&self, include_revoked: bool) -> Result<Vec<PeerRecord>, NodeError> {
         let conn = self.conn.lock().expect("controller.db mutex poisoned");
         let sql = if include_revoked {
-            "SELECT node_id, display_id, name, static_pubkey, paired_at_unix_ms, revoked
+            "SELECT node_id, display_id, name, static_pubkey, paired_at_unix_ms, revoked, version, platform
              FROM peers ORDER BY name ASC, display_id ASC"
         } else {
-            "SELECT node_id, display_id, name, static_pubkey, paired_at_unix_ms, revoked
+            "SELECT node_id, display_id, name, static_pubkey, paired_at_unix_ms, revoked, version, platform
              FROM peers WHERE revoked = 0 ORDER BY name ASC, display_id ASC"
         };
         let mut stmt = conn.prepare(sql)?;
@@ -155,11 +209,15 @@ impl ControllerDb {
             let pk: Vec<u8> = row.get(3)?;
             let paired_at: i64 = row.get(4)?;
             let revoked: i32 = row.get(5)?;
-            Ok((nid, display_id, name, pk, paired_at, revoked))
+            let version: String = row.get(6)?;
+            let platform: String = row.get(7)?;
+            Ok((
+                nid, display_id, name, pk, paired_at, revoked, version, platform,
+            ))
         })?;
         let mut out = Vec::new();
         for item in rows {
-            let (nid, display_id, name, pk, paired_at, revoked) = item?;
+            let (nid, display_id, name, pk, paired_at, revoked, version, platform) = item?;
             out.push(PeerRecord {
                 node_id: blob_to_32(&nid, "peers.node_id")?,
                 display_id,
@@ -167,7 +225,43 @@ impl ControllerDb {
                 static_pubkey: blob_to_32(&pk, "peers.static_pubkey")?,
                 paired_at_unix_ms: u64::try_from(paired_at).unwrap_or(0),
                 revoked: revoked != 0,
+                version,
+                platform,
             });
+        }
+        Ok(out)
+    }
+
+    /// Updates `last_seen_unix_ms` when an authenticated Noise session communicates with `node_id`.
+    pub fn touch_peer_last_seen(&self, node_id: &[u8; 32], unix_ms: u64) -> Result<(), NodeError> {
+        let conn = self.conn.lock().expect("controller.db mutex poisoned");
+        conn.execute(
+            "UPDATE peers SET last_seen_unix_ms = ?2 WHERE node_id = ?1",
+            params![
+                node_id.as_slice(),
+                i64::try_from(unix_ms).unwrap_or(i64::MAX),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Reads the latest `last_seen_unix_ms` map (`node_id -> unix_ms`) for all peers.
+    pub fn peer_last_seen_map(
+        &self,
+    ) -> Result<std::collections::HashMap<[u8; 32], u64>, NodeError> {
+        let conn = self.conn.lock().expect("controller.db mutex poisoned");
+        let mut stmt = conn.prepare("SELECT node_id, last_seen_unix_ms FROM peers")?;
+        let rows = stmt.query_map([], |row| {
+            let nid: Vec<u8> = row.get(0)?;
+            let ts: i64 = row.get(1)?;
+            Ok((nid, ts))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for item in rows {
+            let (nid, ts) = item?;
+            if let Ok(id) = blob_to_32(&nid, "peers.node_id") {
+                out.insert(id, u64::try_from(ts).unwrap_or(0));
+            }
         }
         Ok(out)
     }
@@ -178,6 +272,20 @@ impl ControllerDb {
         let changed = conn.execute(
             "UPDATE peers SET revoked = 1 WHERE display_id = ?1",
             params![display_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Updates the display name of an active Peer by `display_id`. Returns `true` if a row changed.
+    pub fn rename_peer_by_display_id(
+        &self,
+        display_id: &str,
+        name: &str,
+    ) -> Result<bool, NodeError> {
+        let conn = self.conn.lock().expect("controller.db mutex poisoned");
+        let changed = conn.execute(
+            "UPDATE peers SET name = ?2 WHERE display_id = ?1 AND revoked = 0",
+            params![display_id, name],
         )?;
         Ok(changed > 0)
     }
@@ -313,6 +421,211 @@ impl ControllerDb {
         })
         .transpose()
     }
+
+    /// Lists all local Controller aliases sorted by name.
+    pub fn list_aliases(&self) -> Result<Vec<AliasRecord>, NodeError> {
+        let conn = self.conn.lock().expect("controller.db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT alias, target_node_id, capability, args_json, created_at_unix_ms
+             FROM aliases ORDER BY alias ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let alias: String = row.get(0)?;
+            let target: Option<Vec<u8>> = row.get(1)?;
+            let capability: String = row.get(2)?;
+            let args_json: String = row.get(3)?;
+            let created: i64 = row.get(4)?;
+            Ok((alias, target, capability, args_json, created))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (alias, target, capability, args_json, created) = row?;
+            let target_node_id = target
+                .map(|b| blob_to_32(&b, "aliases.target_node_id"))
+                .transpose()?;
+            out.push(AliasRecord {
+                alias,
+                target_node_id,
+                capability,
+                args_json,
+                created_at_unix_ms: u64::try_from(created).unwrap_or(0),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Lists local Controller profiles ordered by creation timestamp then id.
+    pub fn list_profiles(&self) -> Result<Vec<ProfileRecord>, NodeError> {
+        let conn = self.conn.lock().expect("controller.db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, name, role, created_at_unix_ms, active
+             FROM profiles ORDER BY created_at_unix_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            let role: String = row.get(2)?;
+            let created: i64 = row.get(3)?;
+            let active: i32 = row.get(4)?;
+            Ok(ProfileRecord {
+                id,
+                name,
+                role,
+                created_at_unix_ms: u64::try_from(created).unwrap_or(0),
+                active: active != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Fetches a single local Controller profile by id.
+    pub fn get_profile(&self, id: &str) -> Result<Option<ProfileRecord>, NodeError> {
+        let conn = self.conn.lock().expect("controller.db mutex poisoned");
+        conn.query_row(
+            "SELECT id, name, role, created_at_unix_ms, active
+             FROM profiles WHERE id = ?1",
+            params![id],
+            |row| {
+                let id: String = row.get(0)?;
+                let name: String = row.get(1)?;
+                let role: String = row.get(2)?;
+                let created: i64 = row.get(3)?;
+                let active: i32 = row.get(4)?;
+                Ok(ProfileRecord {
+                    id,
+                    name,
+                    role,
+                    created_at_unix_ms: u64::try_from(created).unwrap_or(0),
+                    active: active != 0,
+                })
+            },
+        )
+        .optional()
+        .map_err(NodeError::from)
+    }
+
+    /// Inserts or updates a local Controller profile, atomically switching the active profile
+    /// when `profile.active` is `true`.
+    pub fn upsert_profile(&self, profile: &ProfileRecord) -> Result<(), NodeError> {
+        if !matches!(profile.role.as_str(), "owner" | "member" | "guest") {
+            return Err(NodeError::InvalidArgument(format!(
+                "unknown profile role `{}` (expected owner, member, or guest)",
+                profile.role
+            )));
+        }
+        let mut conn = self.conn.lock().expect("controller.db mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if profile.active {
+            tx.execute("UPDATE profiles SET active = 0 WHERE active = 1", [])?;
+        }
+        tx.execute(
+            "INSERT INTO profiles (id, name, role, created_at_unix_ms, active)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                role = excluded.role,
+                active = CASE WHEN ?5 = 1 THEN 1 ELSE profiles.active END",
+            params![
+                profile.id,
+                profile.name,
+                profile.role,
+                i64::try_from(profile.created_at_unix_ms).unwrap_or(i64::MAX),
+                i32::from(profile.active),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Marks `id` as the single active profile. Returns `true` if the profile exists.
+    pub fn select_profile(&self, id: &str) -> Result<bool, NodeError> {
+        let mut conn = self.conn.lock().expect("controller.db mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: Option<i64> = tx
+            .query_row("SELECT 1 FROM profiles WHERE id = ?1", params![id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if exists.is_none() {
+            return Ok(false);
+        }
+        tx.execute("UPDATE profiles SET active = 0 WHERE active = 1", [])?;
+        tx.execute("UPDATE profiles SET active = 1 WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Deletes a local Controller profile by id. Returns `true` if a row was removed.
+    pub fn delete_profile(&self, id: &str) -> Result<bool, NodeError> {
+        let conn = self.conn.lock().expect("controller.db mutex poisoned");
+        let changed = conn.execute("DELETE FROM profiles WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
+
+    /// Returns the currently active profile, if any.
+    pub fn active_profile(&self) -> Result<Option<ProfileRecord>, NodeError> {
+        let conn = self.conn.lock().expect("controller.db mutex poisoned");
+        conn.query_row(
+            "SELECT id, name, role, created_at_unix_ms, active
+             FROM profiles WHERE active = 1 LIMIT 1",
+            [],
+            |row| {
+                let id: String = row.get(0)?;
+                let name: String = row.get(1)?;
+                let role: String = row.get(2)?;
+                let created: i64 = row.get(3)?;
+                let active: i32 = row.get(4)?;
+                Ok(ProfileRecord {
+                    id,
+                    name,
+                    role,
+                    created_at_unix_ms: u64::try_from(created).unwrap_or(0),
+                    active: active != 0,
+                })
+            },
+        )
+        .optional()
+        .map_err(NodeError::from)
+    }
+
+    /// Persists the locally selected active Target `node_id` (controller-local UI state).
+    pub fn set_active_target(&self, node_id: Option<&[u8; 32]>) -> Result<(), NodeError> {
+        let conn = self.conn.lock().expect("controller.db mutex poisoned");
+        match node_id {
+            Some(id) => {
+                conn.execute(
+                    "INSERT INTO controller_meta (key, value) VALUES ('active_target', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![id.as_slice()],
+                )?;
+            }
+            None => {
+                conn.execute(
+                    "DELETE FROM controller_meta WHERE key = 'active_target'",
+                    [],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the locally selected active Target `node_id`, if any.
+    pub fn active_target(&self) -> Result<Option<[u8; 32]>, NodeError> {
+        let conn = self.conn.lock().expect("controller.db mutex poisoned");
+        let row: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT value FROM controller_meta WHERE key = 'active_target'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        row.map(|bytes| blob_to_32(&bytes, "controller_meta.active_target"))
+            .transpose()
+    }
 }
 
 #[cfg(test)]
@@ -338,6 +651,8 @@ mod tests {
             static_pubkey: [0x33; 32],
             paired_at_unix_ms: 1_798_156_800_000,
             revoked: false,
+            version: "0.1.0".into(),
+            platform: "linux".into(),
         };
         db.upsert_peer(&peer).unwrap();
         assert_eq!(db.get_peer(&nid).unwrap(), Some(peer));
@@ -364,6 +679,72 @@ mod tests {
             created_at_unix_ms: 1_798_156_800_000,
         };
         db.upsert_alias(&alias).unwrap();
-        assert_eq!(db.get_alias("quiet").unwrap(), Some(alias));
+        assert_eq!(db.get_alias("quiet").unwrap(), Some(alias.clone()));
+        assert_eq!(db.list_aliases().unwrap(), vec![alias]);
+
+        let second_alias = AliasRecord {
+            alias: "bedtime".into(),
+            target_node_id: None,
+            capability: "power.suspend".into(),
+            args_json: "{}".into(),
+            created_at_unix_ms: 1_798_156_801_000,
+        };
+        db.upsert_alias(&second_alias).unwrap();
+        let listed = db.list_aliases().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].alias, "bedtime");
+        assert_eq!(listed[1].alias, "quiet");
+    }
+
+    #[test]
+    fn controller_db_profiles_crud_switches_single_active_and_active_target() {
+        let dir = TempDir::new().unwrap();
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let db = ControllerDb::open(&dir.path().join("controller.db")).unwrap();
+
+        let owner = ProfileRecord {
+            id: "p-owner".into(),
+            name: "Ada".into(),
+            role: "owner".into(),
+            created_at_unix_ms: 100,
+            active: true,
+        };
+        let member = ProfileRecord {
+            id: "p-member".into(),
+            name: "Chidi".into(),
+            role: "member".into(),
+            created_at_unix_ms: 200,
+            active: false,
+        };
+        db.upsert_profile(&owner).unwrap();
+        db.upsert_profile(&member).unwrap();
+        assert_eq!(db.active_profile().unwrap().unwrap().id, "p-owner");
+
+        assert!(db.select_profile("p-member").unwrap());
+        assert_eq!(db.active_profile().unwrap().unwrap().id, "p-member");
+        assert!(!db.select_profile("missing").unwrap());
+        assert_eq!(db.list_profiles().unwrap().len(), 2);
+        assert_eq!(db.list_profiles().unwrap()[0].id, "p-owner");
+
+        // Invalid roles are rejected closed.
+        let mut bad = member.clone();
+        bad.id = "p-bad".into();
+        bad.role = "superuser".into();
+        assert!(db.upsert_profile(&bad).is_err());
+
+        assert!(db.delete_profile("p-owner").unwrap());
+        assert!(!db.delete_profile("p-owner").unwrap());
+        assert_eq!(db.list_profiles().unwrap().len(), 1);
+
+        let target = [0x5Au8; 32];
+        assert_eq!(db.active_target().unwrap(), None);
+        db.set_active_target(Some(&target)).unwrap();
+        assert_eq!(db.active_target().unwrap(), Some(target));
+        db.set_active_target(None).unwrap();
+        assert_eq!(db.active_target().unwrap(), None);
     }
 }

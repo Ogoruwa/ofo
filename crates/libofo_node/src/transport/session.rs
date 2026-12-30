@@ -15,6 +15,7 @@ use crate::clock::{
     DEFAULT_SESSION_IDLE_TIMEOUT_MS, FRESHNESS_TOKEN_REFRESH_MS,
 };
 use crate::runtime::OfoNode;
+use crate::settings::NodeSettings;
 use crate::transport::config::HANDSHAKE_TIMEOUT_MS;
 use crate::transport::error::TransportError;
 use crate::transport::ik::{IkSession, connect_ik};
@@ -39,6 +40,17 @@ impl Default for ControllerSessionConfig {
             keepalive_interval_ms: DEFAULT_KEEPALIVE_INTERVAL_MS,
             token_refresh_threshold_ms: FRESHNESS_TOKEN_REFRESH_MS,
             kill_ack_timeout_ms: DEFAULT_KILL_ACK_TIMEOUT_MS,
+        }
+    }
+}
+
+impl ControllerSessionConfig {
+    pub fn from_settings(settings: &NodeSettings) -> Self {
+        Self {
+            idle_timeout_ms: settings.session_idle_timeout_ms,
+            keepalive_interval_ms: settings.keepalive_interval_ms,
+            kill_ack_timeout_ms: settings.kill_ack_timeout_ms,
+            ..Self::default()
         }
     }
 }
@@ -82,7 +94,7 @@ impl ControllerSession {
             peer_node_id,
             addr,
             cached_manifest_hash,
-            ControllerSessionConfig::default(),
+            ControllerSessionConfig::from_settings(&node.settings()),
             Arc::new(BoottimeClockSource),
         )
         .await
@@ -151,6 +163,13 @@ impl ControllerSession {
             return Err(TransportError::Protocol(ProtoError::UnsupportedVersion(
                 ver,
             )));
+        }
+        if let Some(cdb) = node.controller_db() {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            let _ = cdb.touch_peer_last_seen(ik.peer_node_id(), now_ms);
         }
 
         let manifest_hash = if peer_hello.manifest_hash.is_empty() {
@@ -367,6 +386,38 @@ impl ControllerSession {
         self.await_terminal_reply_with_keepalive().await
     }
 
+    /// Queries the authenticated Target for ONLY this Controller's own granted capabilities.
+    pub async fn query_grants(&mut self) -> Result<Vec<pb::PolicyGrantEntry>, TransportError> {
+        let addr = self.ik.remote_addr();
+        self.ik
+            .send_frame(&pb::Frame {
+                freshness_token: None,
+                body: Some(pb::frame::Body::PolicyQueryRequest(
+                    pb::PolicyQueryRequest {},
+                )),
+            })
+            .await?;
+        let reply = timeout(
+            Duration::from_millis(self.config.keepalive_interval_ms.max(2_000)),
+            self.ik.next_frame(),
+        )
+        .await
+        .map_err(|_| TransportError::HandshakeDroppedOrTimeout { addr })??
+        .ok_or(TransportError::HandshakeDroppedOrTimeout { addr })?;
+        self.absorb_frame_token(&reply);
+        match reply.body {
+            Some(pb::frame::Body::PolicyQueryResponse(resp)) => Ok(resp.grants),
+            Some(pb::frame::Body::Error(err)) => Err(TransportError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                err.message,
+            ))),
+            _ => Err(TransportError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected frame in response to PolicyQueryRequest",
+            ))),
+        }
+    }
+
     /// Sends one application keepalive (`Ping`) and expects `Pong`, refreshing any attached token.
     pub async fn send_keepalive(&mut self) -> Result<(), TransportError> {
         let addr = self.ik.remote_addr();
@@ -469,9 +520,13 @@ pub async fn dispatch_kill_resilient(
         freshness_token: None,
         body: Some(pb::frame::Body::Command(kill_cmd.clone())),
     };
-    primary_session.ik.send_frame(&kill_frame).await?;
-
-    let mut primary_wait = Box::pin(primary_session.await_terminal_reply_with_keepalive());
+    // The send is part of the raced future: a dead or stalled socket must not block the fallback.
+    let mut primary_wait = Box::pin(async {
+        match primary_session.ik.send_frame(&kill_frame).await {
+            Ok(()) => primary_session.await_terminal_reply_with_keepalive().await,
+            Err(err) => Err(err),
+        }
+    });
     tokio::select! {
         res = &mut primary_wait => {
             if let Ok(frame) = res {

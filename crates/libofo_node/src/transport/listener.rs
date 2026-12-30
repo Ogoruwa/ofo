@@ -1,18 +1,19 @@
 //! Target LAN TCP listener (`Noise_IK` responder, per-IP rate limiting, silent drop on
 //! unauthenticated/replayed handshakes, and live revocation checks).
 
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ofo_proto::{HandshakePattern, PROTOCOL_VERSION, Preamble, pb};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::time::{Instant as TokioInstant, sleep_until, timeout};
 
-use crate::clock::{DEFAULT_SESSION_IDLE_TIMEOUT_MS, boottime_now_ms};
+use crate::clock::boottime_now_ms;
 use crate::runtime::{CommandContext, NodeRuntime};
 use crate::transport::config::{
     BoundPortInfo, HANDSHAKE_TIMEOUT_MS, IpHandshakeRateLimiter, bind_target_tcp_listener,
@@ -31,7 +32,7 @@ pub struct TargetTcpListener {
     rate_limiter: Arc<IpHandshakeRateLimiter>,
     pairing: Option<Arc<PairingCoordinator>>,
     next_session_id: Arc<AtomicU64>,
-    idle_timeout_ms: u64,
+    idle_timeout_ms: Option<u64>,
 }
 
 impl TargetTcpListener {
@@ -50,7 +51,7 @@ impl TargetTcpListener {
             rate_limiter: Arc::new(IpHandshakeRateLimiter::default()),
             pairing: None,
             next_session_id: Arc::new(AtomicU64::new(1)),
-            idle_timeout_ms: DEFAULT_SESSION_IDLE_TIMEOUT_MS,
+            idle_timeout_ms: None,
         })
     }
 
@@ -67,9 +68,9 @@ impl TargetTcpListener {
         self
     }
 
-    /// Overrides the on-demand session inactivity timeout (defaults to `90_000` ms).
+    /// Overrides the session inactivity timeout from the node settings.
     pub fn with_idle_timeout_ms(mut self, idle_timeout_ms: u64) -> Self {
-        self.idle_timeout_ms = idle_timeout_ms.max(1);
+        self.idle_timeout_ms = Some(idle_timeout_ms.max(1));
         self
     }
 
@@ -87,6 +88,15 @@ impl TargetTcpListener {
 
     /// Accepts incoming LAN connections until `shutdown` signals `true`.
     pub async fn serve(self, mut shutdown: watch::Receiver<bool>) -> Result<(), TransportError> {
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let handler = Arc::new(ConnectionHandler {
+            runtime: self.runtime,
+            rate_limiter: self.rate_limiter,
+            pairing: self.pairing,
+            session_seq: self.next_session_id,
+            idle_timeout_ms: self.idle_timeout_ms,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+        });
         loop {
             tokio::select! {
                 changed = shutdown.changed() => {
@@ -95,33 +105,143 @@ impl TargetTcpListener {
                     }
                 }
                 accept_res = self.listener.accept() => {
-                    let (stream, peer_addr) = accept_res?;
-                    if self.rate_limiter.is_blocked(peer_addr.ip(), boottime_now_ms()) {
+                    let (stream, peer_addr) = match accept_res {
+                        Ok(accepted) => accepted,
+                        Err(_) => {
+                            // e.g. out of file descriptors: back off, keep serving.
+                            tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                            continue;
+                        }
+                    };
+                    if handler
+                        .rate_limiter
+                        .is_blocked(peer_addr.ip(), boottime_now_ms())
+                    {
                         // Silent drop with zero error payload when rate-limited.
                         drop(stream);
                         continue;
                     }
-                    let runtime = Arc::clone(&self.runtime);
-                    let limiter = Arc::clone(&self.rate_limiter);
-                    let pairing = self.pairing.clone();
-                    let session_seq = Arc::clone(&self.next_session_id);
-                    let idle_ms = self.idle_timeout_ms;
+                    let Some(slot) = HandshakeSlot::acquire(&pending, peer_addr.ip()) else {
+                        drop(stream);
+                        continue;
+                    };
+                    let handler = Arc::clone(&handler);
                     tokio::spawn(async move {
-                        handle_incoming_tcp(
-                            stream,
-                            peer_addr,
-                            runtime,
-                            limiter,
-                            pairing,
-                            session_seq,
-                            idle_ms,
-                        )
-                        .await;
+                        handler.handle_incoming_tcp(stream, peer_addr, slot).await;
                     });
                 }
             }
         }
         Ok(())
+    }
+}
+
+/// Caps on connections that have not yet authenticated.
+pub const MAX_PENDING_HANDSHAKES: usize = 64;
+pub const MAX_PENDING_HANDSHAKES_PER_IP: usize = 8;
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+const REVOCATION_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+const HANDSHAKE_LOG_COOLDOWN_MS: u64 = 10_000;
+
+fn log_handshake_failure(peer_ip: IpAddr, reason: &str) {
+    static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+    static SUPPRESSED: AtomicU64 = AtomicU64::new(0);
+
+    let now = boottime_now_ms();
+    let last = LAST_LOG_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < HANDSHAKE_LOG_COOLDOWN_MS
+        || LAST_LOG_MS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        SUPPRESSED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let suppressed = SUPPRESSED.swap(0, Ordering::Relaxed);
+    if suppressed > 0 {
+        eprintln!(
+            "ofo listener: handshake failed from {peer_ip}: {reason} ({suppressed} suppressed)"
+        );
+    } else {
+        eprintln!("ofo listener: handshake failed from {peer_ip}: {reason}");
+    }
+}
+
+type Pending = Arc<Mutex<HashMap<IpAddr, usize>>>;
+
+struct HandshakeSlot {
+    pending: Pending,
+    ip: IpAddr,
+}
+
+impl HandshakeSlot {
+    fn acquire(pending: &Pending, ip: IpAddr) -> Option<Self> {
+        let mut map = pending.lock().expect("pending mutex poisoned");
+        if map.values().sum::<usize>() >= MAX_PENDING_HANDSHAKES
+            || map.get(&ip).copied().unwrap_or(0) >= MAX_PENDING_HANDSHAKES_PER_IP
+        {
+            return None;
+        }
+        *map.entry(ip).or_insert(0) += 1;
+        Some(Self {
+            pending: Arc::clone(pending),
+            ip,
+        })
+    }
+}
+
+impl Drop for HandshakeSlot {
+    fn drop(&mut self) {
+        let mut map = self.pending.lock().expect("pending mutex poisoned");
+        if let Some(n) = map.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                map.remove(&self.ip);
+            }
+        }
+    }
+}
+
+type Sessions = Arc<Mutex<HashMap<[u8; 32], VecDeque<(u64, Arc<Notify>)>>>>;
+
+/// One authenticated session's place in its Controller's quota. A new session always
+/// gets in (so Kill can); the Controller's oldest one is closed instead.
+struct SessionLease {
+    sessions: Sessions,
+    controller: [u8; 32],
+    sid: u64,
+    evicted: Arc<Notify>,
+}
+
+impl SessionLease {
+    fn register(sessions: &Sessions, controller: [u8; 32], sid: u64, limit: u64) -> Self {
+        let evicted = Arc::new(Notify::new());
+        let mut map = sessions.lock().expect("sessions mutex poisoned");
+        let queue = map.entry(controller).or_default();
+        queue.push_back((sid, Arc::clone(&evicted)));
+        while queue.len() as u64 > limit {
+            if let Some((_, oldest)) = queue.pop_front() {
+                oldest.notify_one();
+            }
+        }
+        Self {
+            sessions: Arc::clone(sessions),
+            controller,
+            sid,
+            evicted,
+        }
+    }
+}
+
+impl Drop for SessionLease {
+    fn drop(&mut self) {
+        let mut map = self.sessions.lock().expect("sessions mutex poisoned");
+        if let Some(queue) = map.get_mut(&self.controller) {
+            queue.retain(|(sid, _)| *sid != self.sid);
+            if queue.is_empty() {
+                map.remove(&self.controller);
+            }
+        }
     }
 }
 
@@ -138,61 +258,99 @@ impl Drop for SessionCloseGuard<'_> {
     }
 }
 
-async fn handle_incoming_tcp(
-    mut stream: TcpStream,
-    peer_addr: SocketAddr,
+struct ConnectionHandler {
     runtime: Arc<dyn NodeRuntime>,
     rate_limiter: Arc<IpHandshakeRateLimiter>,
     pairing: Option<Arc<PairingCoordinator>>,
     session_seq: Arc<AtomicU64>,
-    idle_timeout_ms: u64,
-) {
-    let _ = stream.set_nodelay(true);
-    let budget = Duration::from_millis(HANDSHAKE_TIMEOUT_MS);
+    idle_timeout_ms: Option<u64>,
+    sessions: Sessions,
+}
 
-    let mut preamble_buf = [0u8; 5];
-    let preamble = match timeout(budget, stream.read_exact(&mut preamble_buf)).await {
-        Ok(Ok(_)) => match Preamble::parse(&preamble_buf) {
-            Ok(p) => p,
-            Err(_) => {
-                rate_limiter.record_failure(peer_addr.ip(), boottime_now_ms());
-                return;
-            }
-        },
-        _ => {
-            rate_limiter.record_failure(peer_addr.ip(), boottime_now_ms());
-            return;
-        }
-    };
+impl ConnectionHandler {
+    async fn handle_incoming_tcp(
+        &self,
+        mut stream: TcpStream,
+        peer_addr: SocketAddr,
+        slot: HandshakeSlot,
+    ) {
+        let _ = stream.set_nodelay(true);
+        let budget = Duration::from_millis(HANDSHAKE_TIMEOUT_MS);
 
-    match preamble.pattern {
-        HandshakePattern::Ik => {
-            let handshake_res = timeout(
-                budget,
-                accept_ik_after_preamble(runtime.node(), stream, peer_addr, preamble),
-            )
-            .await;
-            let mut session = match handshake_res {
-                Ok(Ok(session)) => session,
-                _ => {
-                    rate_limiter.record_failure(peer_addr.ip(), boottime_now_ms());
+        let mut preamble_buf = [0u8; 5];
+        let preamble = match timeout(budget, stream.read_exact(&mut preamble_buf)).await {
+            Ok(Ok(_)) => match Preamble::parse(&preamble_buf) {
+                Ok(p) => p,
+                Err(err) => {
+                    log_handshake_failure(peer_addr.ip(), &format!("invalid preamble: {err}"));
+                    self.rate_limiter
+                        .record_failure(peer_addr.ip(), boottime_now_ms());
                     return;
                 }
-            };
-            let sid = session_seq.fetch_add(1, Ordering::Relaxed);
-            serve_authenticated_ik_session(&mut session, &*runtime, sid, idle_timeout_ms).await;
-        }
-        HandshakePattern::Xx | HandshakePattern::XxPsk3 => {
-            let Some(coord) = pairing else {
-                rate_limiter.record_failure(peer_addr.ip(), boottime_now_ms());
+            },
+            _ => {
+                log_handshake_failure(peer_addr.ip(), "preamble read failed or timed out");
+                self.rate_limiter
+                    .record_failure(peer_addr.ip(), boottime_now_ms());
                 return;
-            };
-            if coord
-                .handle_incoming_pairing(stream, peer_addr, preamble)
-                .await
-                .is_err()
-            {
-                rate_limiter.record_failure(peer_addr.ip(), boottime_now_ms());
+            }
+        };
+
+        match preamble.pattern {
+            HandshakePattern::Ik => {
+                let handshake_res = timeout(
+                    budget,
+                    accept_ik_after_preamble(self.runtime.node(), stream, peer_addr, preamble),
+                )
+                .await;
+                let mut session = match handshake_res {
+                    Ok(Ok(session)) => session,
+                    Ok(Err(err)) => {
+                        log_handshake_failure(peer_addr.ip(), &format!("IK handshake: {err:?}"));
+                        self.rate_limiter
+                            .record_failure(peer_addr.ip(), boottime_now_ms());
+                        return;
+                    }
+                    Err(_) => {
+                        log_handshake_failure(peer_addr.ip(), "IK handshake timed out");
+                        self.rate_limiter
+                            .record_failure(peer_addr.ip(), boottime_now_ms());
+                        return;
+                    }
+                };
+                drop(slot); // authenticated peers no longer count as pending
+                let sid = self.session_seq.fetch_add(1, Ordering::Relaxed);
+                let idle_timeout_ms = self
+                    .idle_timeout_ms
+                    .unwrap_or_else(|| self.runtime.node().settings().session_idle_timeout_ms);
+                let limit = self.runtime.node().settings().max_sessions_per_controller;
+                let lease =
+                    SessionLease::register(&self.sessions, *session.peer_node_id(), sid, limit);
+                serve_authenticated_ik_session(
+                    &mut session,
+                    &*self.runtime,
+                    sid,
+                    idle_timeout_ms,
+                    &lease.evicted,
+                )
+                .await;
+            }
+            HandshakePattern::Xx | HandshakePattern::XxPsk3 => {
+                let Some(coord) = &self.pairing else {
+                    log_handshake_failure(peer_addr.ip(), "pairing window not configured");
+                    self.rate_limiter
+                        .record_failure(peer_addr.ip(), boottime_now_ms());
+                    return;
+                };
+                if coord
+                    .handle_incoming_pairing(stream, peer_addr, preamble)
+                    .await
+                    .is_err()
+                {
+                    log_handshake_failure(peer_addr.ip(), "pairing handshake failed");
+                    self.rate_limiter
+                        .record_failure(peer_addr.ip(), boottime_now_ms());
+                }
             }
         }
     }
@@ -243,6 +401,7 @@ async fn serve_authenticated_ik_session(
     runtime: &dyn NodeRuntime,
     session_id: u64,
     idle_timeout_ms: u64,
+    evicted: &Notify,
 ) {
     let source_node = *session.peer_node_id();
     let ctx = CommandContext {
@@ -260,8 +419,17 @@ async fn serve_authenticated_ik_session(
     let idle_dur = Duration::from_millis(idle_timeout_ms);
     let mut idle_deadline = TokioInstant::now() + idle_dur;
 
+    let mut revocation_tick = tokio::time::interval(REVOCATION_CHECK_INTERVAL);
+
     loop {
         let frame = tokio::select! {
+            _ = evicted.notified() => break,
+            _ = revocation_tick.tick() => {
+                if !is_controller_still_active(runtime, &source_node) {
+                    break;
+                }
+                continue;
+            }
             _ = sleep_until(idle_deadline) => {
                 // Idle timeout reached; close on-demand session cleanly to save battery.
                 break;
@@ -278,6 +446,13 @@ async fn serve_authenticated_ik_session(
         if !is_controller_still_active(runtime, &source_node) {
             break;
         }
+        if let Some(tdb) = runtime.node().target_db() {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            let _ = tdb.touch_controller_last_seen(&source_node, now_ms);
+        }
 
         // `TokenRefresh` alone does NOT reset the 60-120 s session idle timer.
         let resets_idle = !matches!(frame.body, Some(pb::frame::Body::TokenRefresh(_)));
@@ -288,7 +463,12 @@ async fn serve_authenticated_ik_session(
         }
 
         for resp in responses {
-            if session.send_frame(&resp).await.is_err() {
+            let sent = timeout(
+                Duration::from_millis(HANDSHAKE_TIMEOUT_MS),
+                session.send_frame(&resp),
+            )
+            .await;
+            if !matches!(sent, Ok(Ok(()))) {
                 return;
             }
         }
@@ -362,6 +542,32 @@ async fn dispatch_remote_target_frame(
                     err.to_string(),
                 )],
             }
+        }
+
+        Some(pb::frame::Body::PolicyQueryRequest(_)) => {
+            let grants = ctx
+                .authenticated_source_node
+                .as_ref()
+                .and_then(|source_id| {
+                    runtime
+                        .node()
+                        .target_db()
+                        .and_then(|tdb| tdb.list_controller_grants(Some(source_id)).ok())
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .map(|g| pb::PolicyGrantEntry {
+                    capability: g.capability,
+                    grant: g.policy.as_str().to_owned(),
+                })
+                .collect();
+            let freshness_token = maybe_issue_freshness_token(runtime, ctx).await;
+            vec![pb::Frame {
+                freshness_token,
+                body: Some(pb::frame::Body::PolicyQueryResponse(
+                    pb::PolicyQueryResponse { grants },
+                )),
+            }]
         }
 
         Some(pb::frame::Body::Command(cmd)) => {

@@ -8,9 +8,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use libofo_node::{
-    ADMIN_SOCK_NAME, AuditDb, CONTROL_SOCK_NAME, ControllerDb, IpcClient, Keystore, NodeMode,
-    OfoNode, PersistedTransportConfig, QrPairingPayload, admin_ops, build_admin_frame,
-    check_file_mode_0600, pair_with_qr, pair_with_short_code, resolve_advertisable_lan_addrs,
+    AuditDb, ControllerDb, IpcClient, Keystore, NodeMode, OfoNode, PersistedTransportConfig,
+    QrPairingPayload, admin_ops, build_admin_frame, check_file_mode_0600, pair_with_qr,
+    pair_with_short_code, resolve_advertisable_lan_addrs, resolve_ipc_socket_paths,
+    verify_secure_ipc_socket,
 };
 use ofo_controller::{
     IntentPipeline, PeerDirectory, PeerInfo, PipelineInput, PipelineOutcome, SessionManager,
@@ -21,7 +22,7 @@ use ofo_proto::{DEFAULT_TCP_PORT, pb};
 #[derive(Debug, Parser)]
 #[command(name = "ofo", about = "Control your own devices locally via Ofo")]
 struct Cli {
-    /// Override the Ofo data directory containing sockets and databases.
+    /// Override the Ofo data directory containing databases and node.key.
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
 
@@ -100,6 +101,21 @@ enum Commands {
     },
     /// Run local health, socket, keystore, and platform readiness checks.
     Doctor,
+    /// Voice capture commands over control.sock.
+    Voice {
+        #[command(subcommand)]
+        action: VoiceAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum VoiceAction {
+    /// Start push-to-talk on a single control.sock connection, stop on Enter, cancel on Ctrl+C.
+    Listen {
+        /// InteractionSession surface identifier for ephemeral preview routing.
+        #[arg(long, default_value = "cli")]
+        surface: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -138,6 +154,10 @@ enum PolicyArg {
 }
 
 fn default_data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join("Library/Application Support/ofo");
+    }
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
         return PathBuf::from(xdg).join("ofo");
     }
@@ -361,8 +381,9 @@ fn detect_linux_firewall_tools() -> (Vec<&'static str>, bool) {
 }
 
 async fn run_doctor(data_dir: &Path, json_output: bool) -> Result<(), String> {
-    let control_sock = data_dir.join(CONTROL_SOCK_NAME);
-    let admin_sock = data_dir.join(ADMIN_SOCK_NAME);
+    let ipc_paths = resolve_ipc_socket_paths().map_err(|e| e.to_string())?;
+    let control_sock = ipc_paths.control;
+    let admin_sock = ipc_paths.admin;
     let keyfile = data_dir.join("node.key");
     let audit_db_path = data_dir.join("audit.db");
 
@@ -370,8 +391,8 @@ async fn run_doctor(data_dir: &Path, json_output: bool) -> Result<(), String> {
     let admin_exists = admin_sock.exists();
     let key_exists = keyfile.exists();
     let key_mode_ok = key_exists && check_file_mode_0600(&keyfile).is_ok();
-    let control_mode_ok = control_exists && check_file_mode_0600(&control_sock).is_ok();
-    let admin_mode_ok = admin_exists && check_file_mode_0600(&admin_sock).is_ok();
+    let control_mode_ok = control_exists && verify_secure_ipc_socket(&control_sock).is_ok();
+    let admin_mode_ok = admin_exists && verify_secure_ipc_socket(&admin_sock).is_ok();
 
     let daemon_ping = if control_exists {
         match IpcClient::connect(&control_sock).await {
@@ -467,7 +488,10 @@ async fn run_doctor(data_dir: &Path, json_output: bool) -> Result<(), String> {
     let (audit_integrity, audit_entries, audit_error) = if audit_exists {
         match AuditDb::open(&audit_db_path).and_then(|db| db.verify_integrity()) {
             Ok(report) => (Some("ok"), Some(report.entry_count), None),
-            Err(err) => (Some("corrupted"), None, Some(err.to_string())),
+            Err(libofo_node::NodeError::AuditAnchorUnavailable(msg)) => {
+                (Some("unavailable"), None, Some(msg))
+            }
+            Err(err) => (Some("failed"), None, Some(err.to_string())),
         }
     } else {
         (None, None, None)
@@ -592,12 +616,12 @@ async fn run_doctor(data_dir: &Path, json_output: bool) -> Result<(), String> {
 }
 
 async fn send_admin(
-    data_dir: &Path,
+    _data_dir: &Path,
     cap: &str,
     args: Vec<pb::Arg>,
     json: bool,
 ) -> Result<(), String> {
-    let admin_sock = data_dir.join(ADMIN_SOCK_NAME);
+    let admin_sock = resolve_ipc_socket_paths().map_err(|e| e.to_string())?.admin;
     let mut client = IpcClient::connect(&admin_sock)
         .await
         .map_err(|e| format_ipc_connect_error(&admin_sock, &e))?;
@@ -653,7 +677,7 @@ fn load_local_directory(data_dir: &Path) -> PeerDirectory {
 }
 
 async fn send_control_command(
-    data_dir: &Path,
+    _data_dir: &Path,
     target_node: [u8; 32],
     batch_id: Option<Vec<u8>>,
     cap: &str,
@@ -661,7 +685,9 @@ async fn send_control_command(
     dry_run: bool,
     json: bool,
 ) -> Result<(), String> {
-    let control_sock = data_dir.join(CONTROL_SOCK_NAME);
+    let control_sock = resolve_ipc_socket_paths()
+        .map_err(|e| e.to_string())?
+        .control;
     let mut client = IpcClient::connect(&control_sock)
         .await
         .map_err(|e| format_ipc_connect_error(&control_sock, &e))?;
@@ -773,7 +799,9 @@ async fn dispatch_pipeline_output(
             approved,
             ..
         } => {
-            let control_sock = data_dir.join(CONTROL_SOCK_NAME);
+            let control_sock = resolve_ipc_socket_paths()
+                .map_err(|e| e.to_string())?
+                .control;
             let mut client = IpcClient::connect(&control_sock)
                 .await
                 .map_err(|e| format_ipc_connect_error(&control_sock, &e))?;
@@ -795,7 +823,9 @@ async fn dispatch_pipeline_output(
             Ok(())
         }
         PipelineOutcome::Cancel { .. } => {
-            let control_sock = data_dir.join(CONTROL_SOCK_NAME);
+            let control_sock = resolve_ipc_socket_paths()
+                .map_err(|e| e.to_string())?
+                .control;
             let mut client = IpcClient::connect(&control_sock)
                 .await
                 .map_err(|e| format_ipc_connect_error(&control_sock, &e))?;
@@ -828,6 +858,9 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
 
     match cli.command {
         Commands::Doctor => run_doctor(&data_dir, json).await,
+        Commands::Voice { action } => match action {
+            VoiceAction::Listen { surface } => run_voice_listen(&data_dir, &surface, json).await,
+        },
         Commands::Visibility { state } => match state {
             None => send_admin(&data_dir, admin_ops::VISIBILITY_GET, Vec::new(), json).await,
             Some(s) => {
@@ -854,7 +887,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 }
                 send_admin(
                     &data_dir,
-                    admin_ops::KILL_SET,
+                    admin_ops::KILL_LOCAL,
                     vec![bool_arg("killed", false)],
                     json,
                 )
@@ -965,7 +998,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                                 .to_string()
                         })?;
                         let payload =
-                            QrPairingPayload::decode_json(&qr_raw).map_err(|e| e.to_string())?;
+                            QrPairingPayload::decode_compact(&qr_raw).map_err(|e| e.to_string())?;
                         let override_addr = match addr {
                             Some(raw_addr) => Some(raw_addr.parse::<SocketAddr>().map_err(|e| {
                                 format!(
@@ -998,7 +1031,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
         }
         Commands::Policy { action } => match action {
             PolicyAction::List => {
-                send_admin(&data_dir, admin_ops::POLICY_LIST, Vec::new(), json).await
+                send_admin(&data_dir, admin_ops::GRANT_LIST, Vec::new(), json).await
             }
             PolicyAction::Set {
                 controller,
@@ -1013,7 +1046,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 };
                 send_admin(
                     &data_dir,
-                    admin_ops::POLICY_SET,
+                    admin_ops::GRANT_SET,
                     vec![
                         str_arg("controller", controller),
                         str_arg("capability", capability),
@@ -1139,6 +1172,217 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn make_voice_cmd(capability: &str, args: Vec<pb::Arg>) -> pb::Frame {
+    let mut id = [0u8; 16];
+    let _ = getrandom::getrandom(&mut id);
+    pb::Frame {
+        freshness_token: None,
+        body: Some(pb::frame::Body::Command(pb::Command {
+            meta: Some(pb::RequestMeta {
+                id: id.to_vec(),
+                protocol_version: 1,
+                target_node: Vec::new(),
+                freshness_token: Vec::new(),
+                user_id: String::new(),
+                auth_method: pb::AuthMethod::DeviceUnlock as i32,
+                origin: pb::Origin::Voice as i32,
+                issued_at_unix_ms: 0,
+                dry_run: false,
+            }),
+            capability: capability.to_owned(),
+            args,
+            batch_id: None,
+        })),
+    }
+}
+
+fn print_voice_event(ev: &pb::Event, json_output: bool) {
+    if json_output {
+        let mut values = serde_json::Map::new();
+        for arg in &ev.values {
+            let v = match &arg.value {
+                Some(pb::arg::Value::StringValue(s)) => serde_json::json!(s),
+                Some(pb::arg::Value::IntValue(n)) => serde_json::json!(n),
+                Some(pb::arg::Value::BoolValue(b)) => serde_json::json!(b),
+                Some(pb::arg::Value::BytesValue(b)) => serde_json::json!(b.len()),
+                None => serde_json::Value::Null,
+            };
+            values.insert(arg.name.clone(), v);
+        }
+        println!(
+            "{}",
+            serde_json::json!({
+                "event": ev.name,
+                "values": values,
+            })
+        );
+        return;
+    }
+
+    if ev.name == "voice.preview" {
+        let heard = ev
+            .values
+            .iter()
+            .find(|a| a.name == "heard_text")
+            .and_then(|a| match &a.value {
+                Some(pb::arg::Value::StringValue(s)) => Some(s.as_str()),
+                _ => None,
+            })
+            .unwrap_or("");
+        let dispatched = ev
+            .values
+            .iter()
+            .find(|a| a.name == "dispatched_message")
+            .and_then(|a| match &a.value {
+                Some(pb::arg::Value::StringValue(s)) => Some(s.as_str()),
+                _ => None,
+            })
+            .unwrap_or("");
+        println!("Heard: {heard} -> Dispatched: {dispatched}");
+        return;
+    }
+
+    let details: Vec<String> = ev
+        .values
+        .iter()
+        .map(|arg| {
+            let v = match &arg.value {
+                Some(pb::arg::Value::StringValue(s)) => s.clone(),
+                Some(pb::arg::Value::IntValue(n)) => n.to_string(),
+                Some(pb::arg::Value::BoolValue(b)) => b.to_string(),
+                Some(pb::arg::Value::BytesValue(b)) => format!("{} bytes", b.len()),
+                None => "(empty)".into(),
+            };
+            format!("{}={v}", arg.name)
+        })
+        .collect();
+    if details.is_empty() {
+        println!("{}", ev.name);
+    } else {
+        println!("{} ({})", ev.name, details.join(", "));
+    }
+}
+
+async fn run_voice_listen(
+    _data_dir: &Path,
+    surface: &str,
+    json_output: bool,
+) -> Result<(), String> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let sock_path = resolve_ipc_socket_paths()
+        .map_err(|e| e.to_string())?
+        .control;
+    let mut client = IpcClient::connect(&sock_path)
+        .await
+        .map_err(|e| format!("failed to connect to {}: {e}", sock_path.display()))?;
+
+    // 1. Subscribe to voice events on this single connection.
+    let sub_resp = client
+        .request(make_voice_cmd("voice.subscribe", Vec::new()))
+        .await
+        .map_err(|e| format!("voice.subscribe failed: {e}"))?;
+    if let Some(pb::frame::Body::Error(err)) = sub_resp.body {
+        return Err(err.message);
+    }
+
+    // 2. Start push-to-talk capture owned by this connection.
+    client
+        .send_frame(make_voice_cmd(
+            "voice.start",
+            vec![str_arg("surface_id", surface)],
+        ))
+        .await
+        .map_err(|e| format!("voice.start failed: {e}"))?;
+
+    if !json_output {
+        println!("Listening. Press Enter to stop, or Ctrl+C to cancel.");
+    }
+
+    let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut stop_sent = false;
+    let mut completed = false;
+    let mut saw_preview = false;
+
+    loop {
+        tokio::select! {
+            frame_res = client.next_frame() => {
+                let frame = frame_res.map_err(|e| format!("control.sock closed: {e}"))?;
+                match frame.body {
+                    Some(pb::frame::Body::Event(ev)) => {
+                        if ev.name == "voice.preview" {
+                            saw_preview = true;
+                        }
+                        if ev.name == "voice.completed" {
+                            completed = true;
+                        }
+                        print_voice_event(&ev, json_output);
+                        if completed {
+                            let succeeded = ev.values.iter().any(|a| {
+                                a.name == "succeeded"
+                                    && matches!(a.value, Some(pb::arg::Value::BoolValue(true)))
+                            });
+                            if !succeeded && !stop_sent {
+                                if !json_output {
+                                    println!("Capture timed out.");
+                                }
+                                break;
+                            }
+                            if saw_preview || !succeeded {
+                                break;
+                            }
+                        }
+                    }
+                    Some(pb::frame::Body::Result(res)) => {
+                        if stop_sent {
+                            let still_processing = res.values.iter().any(|a| {
+                                a.name == "processing"
+                                    && matches!(a.value, Some(pb::arg::Value::BoolValue(true)))
+                            });
+                            if !still_processing && !completed {
+                                if !json_output {
+                                    println!("Capture stopped (no audio/STT backend attached in ofod).");
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    Some(pb::frame::Body::Error(err)) => {
+                        if json_output {
+                            println!(
+                                "{}",
+                                serde_json::json!({ "error": err.message })
+                            );
+                        } else {
+                            eprintln!("{}", err.message);
+                        }
+                        return Err(err.message);
+                    }
+                    _ => {}
+                }
+            }
+            line_res = stdin_lines.next_line(), if !stop_sent => {
+                let _ = line_res;
+                stop_sent = true;
+                client
+                    .send_frame(make_voice_cmd("voice.stop", Vec::new()))
+                    .await
+                    .map_err(|e| format!("voice.stop failed: {e}"))?;
+            }
+            sig_res = tokio::signal::ctrl_c() => {
+                let _ = sig_res;
+                let _ = client.send_frame(make_voice_cmd("voice.cancel", Vec::new())).await;
+                if !json_output {
+                    println!("Cancelled.");
+                }
+                break;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1181,6 +1425,8 @@ mod tests {
                 static_pubkey: [11u8; 32],
                 paired_at_unix_ms: 1_798_156_800_000,
                 revoked: false,
+                version: String::new(),
+                platform: String::new(),
             })
             .unwrap();
 

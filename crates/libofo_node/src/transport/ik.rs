@@ -157,6 +157,12 @@ pub async fn connect_ik(
         ));
     }
 
+    if !crate::transport::discovery::is_local_or_private_ip(addr.ip()) {
+        return Err(TransportError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Refusing non-local connection to {addr}: Ofo is strictly LAN-only."),
+        )));
+    }
     let budget = Duration::from_millis(HANDSHAKE_TIMEOUT_MS);
     let session = timeout(budget, async {
         let mut stream = TcpStream::connect(addr)

@@ -41,6 +41,8 @@ fn pair_nodes(controller: &OfoNode, target: &OfoNode) {
             static_pubkey: *t_id.public_key(),
             paired_at_unix_ms: 1_798_156_800_000,
             revoked: false,
+            version: String::new(),
+            platform: String::new(),
         })
         .unwrap();
 
@@ -54,6 +56,8 @@ fn pair_nodes(controller: &OfoNode, target: &OfoNode) {
             static_pubkey: *c_id.public_key(),
             paired_at_unix_ms: 1_798_156_800_000,
             revoked: false,
+            version: String::new(),
+            platform: String::new(),
         })
         .unwrap();
 }

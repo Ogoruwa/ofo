@@ -18,4 +18,4 @@ ofo-controller = { path = "../ofo-controller" }
 ofo-proto = { path = "../ofo-proto" }
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "signal"] }

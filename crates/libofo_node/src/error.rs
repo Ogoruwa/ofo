@@ -46,4 +46,10 @@ pub enum NodeError {
 
     #[error("IPC error: {0}")]
     Ipc(String),
+
+    #[error("audit integrity failure: {0}")]
+    AuditIntegrity(String),
+
+    #[error("audit anchor unavailable (unlock OS keyring and retry): {0}")]
+    AuditAnchorUnavailable(String),
 }

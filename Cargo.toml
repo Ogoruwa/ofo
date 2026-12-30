@@ -5,13 +5,14 @@ members = [
     "crates/ofo-catalog",
     "crates/ofo-controller",
     "crates/ofo-target",
+    "crates/ofo-keyring",
     "crates/ofo-voice",
     "crates/libofo_node",
     "crates/ofod",
     "crates/ofo-cli",
     "crates/ofo-elevate",
     "tools/vector-gen",
-    "xtask",
+    "xtask", "crates/ofo-ffi",
 ]
 
 [workspace.package]

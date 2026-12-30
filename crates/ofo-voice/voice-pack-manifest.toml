@@ -1,0 +1,107 @@
+# Ofo voice-pack manifest (CPU/XNNPACK via sherpa-onnx).
+#
+# All runtime files MUST pass BLAKE3 verification before sherpa-onnx opens them,
+# and unexpected files in a model directory are rejected.
+# Release/CI packaging (`tools/check_voice_pack_release.py`) refuses any model
+# whose `redistribution_status` is not `"cleared"`.
+#
+# Optional benchmark-only model (NOT bundled or included in release packs):
+#   sherpa-onnx-streaming-zipformer-en-2023-06-21
+#   Note: lacks `bpe.model` / `bpe.vocab`, so it cannot support hotword boosting.
+
+schema_version = 1
+
+[[models]]
+id = "stt-zipformer-en-2023-06-26"
+role = "stt"
+source_url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-2023-06-26.tar.bz2"
+archive_blake3 = "45e3b13386835c6bce648065753c02be44bae3b6fa8b11d3da7544f813d48075"
+stated_license = "Apache-2.0 (Zengwei/icefall-asr-librispeech-streaming-zipformer-2023-05-17 & csukuangfj/sherpa-onnx)"
+training_data = "LibriSpeech (CC BY 4.0)"
+redistribution_status = "cleared"
+bundled = true
+# Note: archive ships `chunk-16-left-128` (not `chunk-16-left-64`).
+# `bpe.vocab` (500 entries) was generated deterministically from `bpe.model` via:
+#   .venv/bin/python tools/export_bpe_vocab.py \
+#     --bpe-model models/extracted/stt-zipformer-en-2023-06-26/bpe.model \
+#     --output models/extracted/stt-zipformer-en-2023-06-26/bpe.vocab
+
+[[models.files]]
+path = "encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx"
+blake3 = "58c0f9c1bce9604d39c8de96ad86dc3c4d3222af68406c5c0337f53a54eae771"
+
+[[models.files]]
+path = "decoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx"
+blake3 = "a4b4a315afedba05f82a1d823c6935468155d865f4b3ce0bce722735d4e54b22"
+
+[[models.files]]
+path = "joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx"
+blake3 = "031f5163d45bb0e5e9f115817420a310e90eafce579b8efcbca888270ace033c"
+
+[[models.files]]
+path = "tokens.txt"
+blake3 = "38e53e1c5d315eb78b6b498cc98df3ba521af3e54991431ce581f985cdb8abd2"
+
+[[models.files]]
+path = "bpe.model"
+blake3 = "fd000ba74902c9cab40b2dc651561afab6cc1abe2ace26cbdf79686c0d57d010"
+
+[[models.files]]
+path = "bpe.vocab"
+blake3 = "b05ffa17af8ea2996a0fd194e4bd33743ef0bd28c224ec71cbaa89f5e101f0e5"
+
+[[models]]
+id = "kws-zipformer-gigaspeech-3.3m"
+role = "kws"
+source_url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2"
+archive_blake3 = "af6ada264ee723af89fe73ce56fc6018c28d66199edeb2eff1c051619747d0f4"
+stated_license = "Apache-2.0 (archive README.md); upstream does not grant commercial dataset clearance"
+training_data = "GigaSpeech XL 10000h (SpeechColab Terms of Access: non-commercial research/educational; YouTube/podcast audio)"
+redistribution_status = "uncleared"
+bundled = false
+
+[[models.files]]
+path = "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx"
+blake3 = "fe0adc443da4d34ab1cf0d6c3acb66efa8db1342327ca538697842ecdffd5050"
+
+[[models.files]]
+path = "decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx"
+blake3 = "995501fd892ed161a5ec74643512fd8c34a88ea4fdfd86ddd84bd78810f5b81f"
+
+[[models.files]]
+path = "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx"
+blake3 = "71b48ea9d8f2a8352498f0ffcbe95cbec8a4013a506933c8f960d30913d96df2"
+
+[[models.files]]
+path = "tokens.txt"
+blake3 = "6c5f926c6fad0dcbe95800245c984f8245167b763a8a2f8fe163ccda9b4b30e3"
+
+[[models.files]]
+path = "bpe.model"
+blake3 = "f4d7f857be02f4be9cbe7f68b6f6ecd2a57279db75997d63f51b05a4ad78f095"
+
+[[models]]
+id = "sv-campplus-en-voxceleb"
+role = "speaker_verification"
+source_url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx"
+stated_license = "Apache-2.0 (3D-Speaker & sherpa-onnx); does not clear underlying YouTube copyright/publicity rights"
+training_data = "VoxCeleb2 (research use; CC BY 4.0 / CC BY-SA 4.0 metadata; YouTube audio copyright retained by owners)"
+redistribution_status = "uncleared"
+bundled = false
+
+[[models.files]]
+path = "3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx"
+blake3 = "e5c13b66b6e52767650315c0bc5d59cc099cd09f5c395864808eefeed2662a68"
+
+[[models]]
+id = "silero-vad"
+role = "vad"
+source_url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
+stated_license = "MIT (snakers4/silero-vad)"
+training_data = "Silero VAD pretrained weights (MIT)"
+redistribution_status = "cleared"
+bundled = true
+
+[[models.files]]
+path = "silero_vad.onnx"
+blake3 = "c9bfc1f4f55286462298cfe26fd39d5ae38f7957f0e580feb8babdcd1ea78ed2"

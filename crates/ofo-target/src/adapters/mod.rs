@@ -1,7 +1,10 @@
-//! Linux user-session Capability adapters, dry-run handling, and manifest generation.
+//! Cross-platform Capability adapter registry, validation, dry-run handling, and manifest generation.
+//!
+//! Shared security invariants (allowlist enforcement, argument validation, `file_ref` pre-checks,
+//! and elevated-runner dispatch) live in this module. OS-specific execution backends live in
+//! sibling modules selected at compile time via `#[cfg(target_os = "...")]`.
 
 use std::collections::VecDeque;
-use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -12,8 +15,35 @@ use tokio::sync::watch;
 
 use crate::clock::Clock;
 use crate::policy::{AllowlistConfig, NodeId, PolkitPowerChecker};
-use crate::process::{CommandSpec, ProcessError, ProcessExecutor, ProcessOutcome, ProcessStatus};
+use crate::process::{ProcessError, ProcessExecutor, ProcessOutcome, ProcessStatus};
 use crate::stores::{FileIdentity, FileRefError, FileRefStore};
+
+#[cfg(target_os = "linux")]
+#[path = "linux.rs"]
+mod platform;
+#[cfg(target_os = "macos")]
+#[path = "macos.rs"]
+mod platform;
+#[cfg(target_os = "windows")]
+#[path = "windows.rs"]
+mod platform;
+#[cfg(target_os = "android")]
+#[path = "android.rs"]
+mod platform;
+#[cfg(target_os = "ios")]
+#[path = "ios.rs"]
+mod platform;
+
+#[cfg(target_os = "linux")]
+pub(crate) const CURRENT_PLATFORM: Platform = Platform::Linux;
+#[cfg(target_os = "macos")]
+pub(crate) const CURRENT_PLATFORM: Platform = Platform::MacOs;
+#[cfg(target_os = "windows")]
+pub(crate) const CURRENT_PLATFORM: Platform = Platform::Windows;
+#[cfg(target_os = "android")]
+pub(crate) const CURRENT_PLATFORM: Platform = Platform::Android;
+#[cfg(target_os = "ios")]
+pub(crate) const CURRENT_PLATFORM: Platform = Platform::Ios;
 
 #[derive(Debug, Clone)]
 pub struct SystemPaths {
@@ -25,11 +55,18 @@ pub struct SystemPaths {
 
 impl Default for SystemPaths {
     fn default() -> Self {
+        let disk_stat_path = if cfg!(target_os = "android") {
+            // Do not hardcode `/data` on Android (SELinux may deny listing/statting it for app UIDs).
+            // Embedded callers override this with the app-private `data_dir` via `with_system_paths`.
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        } else {
+            PathBuf::from("/")
+        };
         Self {
             power_supply_dir: PathBuf::from("/sys/class/power_supply"),
             meminfo_path: PathBuf::from("/proc/meminfo"),
             uptime_path: PathBuf::from("/proc/uptime"),
-            disk_stat_path: PathBuf::from("/"),
+            disk_stat_path,
         }
     }
 }
@@ -74,13 +111,14 @@ pub trait ElevatedExecutor: Send + Sync {
     >;
 }
 
-/// Registry of Linux user-session Capability adapters.
+/// Registry of user-session Capability adapters for the current platform.
 pub struct AdapterRegistry {
-    executor: ProcessExecutor,
-    allowlists: Arc<AllowlistConfig>,
-    polkit: Arc<dyn PolkitPowerChecker>,
-    elevated: Option<Arc<dyn ElevatedExecutor>>,
-    paths: SystemPaths,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) executor: ProcessExecutor,
+    pub(crate) allowlists: Arc<AllowlistConfig>,
+    pub(crate) polkit: Arc<dyn PolkitPowerChecker>,
+    pub(crate) elevated: Option<Arc<dyn ElevatedExecutor>>,
+    pub(crate) paths: SystemPaths,
 }
 
 impl AdapterRegistry {
@@ -113,6 +151,9 @@ impl AdapterRegistry {
     }
 
     pub fn is_prerequisite_ready(&self, def: &CapabilityDef) -> bool {
+        if def.cap_id != CapabilityId::ControlKill && !platform::is_implemented(def.cap_id) {
+            return false;
+        }
         match def.execution_plane {
             ExecutionPlane::UserSession => true,
             ExecutionPlane::Polkit => self.polkit.is_power_rule_active(),
@@ -184,10 +225,10 @@ impl AdapterRegistry {
         }
     }
 
-    /// Builds the Linux Target `pb::CapabilityList` reflecting active prerequisites and allowlists.
+    /// Builds the Target `pb::CapabilityList` reflecting active prerequisites and allowlists.
     pub fn build_manifest(&self) -> pb::CapabilityList {
         ofo_catalog::build_proto_manifest(
-            Platform::Linux,
+            CURRENT_PLATFORM,
             |def| self.is_prerequisite_ready(def),
             |cap, arg| self.choices_for(cap, arg),
         )
@@ -202,7 +243,7 @@ impl AdapterRegistry {
         clock: &dyn Clock,
         file_refs: &Mutex<FileRefStore>,
     ) -> Result<(), AdapterFailure> {
-        if !def.supports_platform(Platform::Linux) {
+        if !def.supports_platform(CURRENT_PLATFORM) {
             return Err(AdapterFailure::new(
                 pb::ErrorCode::UnknownCapability,
                 format!("{} is not supported on this device.", def.id),
@@ -269,40 +310,7 @@ impl AdapterRegistry {
         }
 
         let timeout = Duration::from_millis(u64::from(def.timeout_ms));
-        match def.cap_id {
-            CapabilityId::DeviceBattery => Ok(self.run_device_battery(&ctx)),
-            CapabilityId::DeviceStatus => Ok(self.run_device_status(&ctx)),
-            CapabilityId::NetCheck => self.run_net_check(args, timeout, &ctx).await,
-            CapabilityId::ServiceStatus => self.run_service_status(args, timeout, &ctx).await,
-            CapabilityId::FilesSearch => Ok(self.run_files_search(args, &ctx)?),
-            CapabilityId::FilesTrash => self.run_files_trash(args, timeout, &ctx).await,
-            CapabilityId::FilesDelete => Ok(self.run_files_delete(args, &ctx)?),
-            CapabilityId::AppList => Ok(self.run_app_list(&ctx)),
-            CapabilityId::AppLaunch => self.run_app_launch(args, &ctx).await,
-            CapabilityId::AppClose => self.run_app_close(args, timeout, &ctx).await,
-            CapabilityId::AudioMute => self.run_audio_mute(args, timeout, &ctx).await,
-            CapabilityId::AudioVolumeSet => self.run_audio_volume_set(args, timeout, &ctx).await,
-            CapabilityId::AudioVolumeStep => self.run_audio_volume_step(args, timeout, &ctx).await,
-            CapabilityId::MediaNext => self.run_playerctl("next", timeout, &ctx).await,
-            CapabilityId::MediaPause => self.run_playerctl("pause", timeout, &ctx).await,
-            CapabilityId::MediaPrevious => self.run_playerctl("previous", timeout, &ctx).await,
-            CapabilityId::MediaResume => self.run_playerctl("play", timeout, &ctx).await,
-            CapabilityId::DisplayBrightnessSet => {
-                self.run_brightness_set(args, timeout, &ctx).await
-            }
-            CapabilityId::NotifyShow => self.run_notify_show(args, timeout, &ctx).await,
-            CapabilityId::SessionLock => self.run_session_lock(timeout, &ctx).await,
-            CapabilityId::DeviceRing => self.run_device_ring(args, timeout, &ctx).await,
-            CapabilityId::PowerSuspend => self.run_power("suspend", timeout, &ctx).await,
-            CapabilityId::PowerRestart => self.run_power("reboot", timeout, &ctx).await,
-            CapabilityId::PowerShutdown => self.run_power("poweroff", timeout, &ctx).await,
-            CapabilityId::ControlKill | CapabilityId::PkgInstall | CapabilityId::ServiceRestart => {
-                Err(AdapterFailure::new(
-                    pb::ErrorCode::Denied,
-                    "This action cannot run through user-session adapters.",
-                ))
-            }
-        }
+        platform::execute_platform_step(self, def, args, timeout, ctx).await
     }
 
     fn execute_dry_run(
@@ -319,9 +327,25 @@ impl AdapterRegistry {
         ))
     }
 
-    fn run_device_battery(&self, ctx: &ExecutionContext<'_>) -> pb::Result {
-        let Ok(entries) = std::fs::read_dir(&self.paths.power_supply_dir) else {
-            return ok_result(ctx.request_id, vec![arg_bool("has_battery", false)]);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn run_device_battery(
+        &self,
+        ctx: &ExecutionContext<'_>,
+    ) -> Result<pb::Result, AdapterFailure> {
+        let entries = match std::fs::read_dir(&self.paths.power_supply_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(AdapterFailure::new(
+                    pb::ErrorCode::Denied,
+                    "Battery sysfs information is not readable by this app process.",
+                ));
+            }
+            Err(_) => {
+                return Ok(ok_result(
+                    ctx.request_id,
+                    vec![arg_bool("has_battery", false)],
+                ));
+            }
         };
 
         let mut supplies: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
@@ -336,6 +360,11 @@ impl AdapterRegistry {
             if kind.trim() != "Battery" && !name.starts_with("BAT") {
                 continue;
             }
+            // Skip peripheral batteries (wireless mice/keyboards) marked `scope = Device`.
+            let scope = std::fs::read_to_string(path.join("scope")).unwrap_or_default();
+            if scope.trim().eq_ignore_ascii_case("Device") {
+                continue;
+            }
             let cap_raw = std::fs::read_to_string(path.join("capacity")).ok();
             let percent = cap_raw
                 .and_then(|s| s.trim().parse::<i64>().ok())
@@ -345,7 +374,7 @@ impl AdapterRegistry {
                 .unwrap_or_else(|_| "Unknown".to_owned());
             let charging = status.eq_ignore_ascii_case("Charging");
 
-            return ok_result(
+            return Ok(ok_result(
                 ctx.request_id,
                 vec![
                     arg_bool("has_battery", true),
@@ -353,13 +382,17 @@ impl AdapterRegistry {
                     arg_string("status", status),
                     arg_bool("charging", charging),
                 ],
-            );
+            ));
         }
 
-        ok_result(ctx.request_id, vec![arg_bool("has_battery", false)])
+        Ok(ok_result(
+            ctx.request_id,
+            vec![arg_bool("has_battery", false)],
+        ))
     }
 
-    fn run_device_status(&self, ctx: &ExecutionContext<'_>) -> pb::Result {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn run_device_status(&self, ctx: &ExecutionContext<'_>) -> pb::Result {
         let (mem_total_bytes, mem_available_bytes) = parse_meminfo(&self.paths.meminfo_path);
         let uptime_seconds = parse_uptime_seconds(&self.paths.uptime_path);
         let (disk_total_bytes, disk_available_bytes) = read_disk_stats(&self.paths.disk_stat_path);
@@ -376,7 +409,8 @@ impl AdapterRegistry {
         )
     }
 
-    async fn run_net_check(
+    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+    pub(crate) async fn run_net_check(
         &self,
         args: &[pb::Arg],
         timeout: Duration,
@@ -391,9 +425,11 @@ impl AdapterRegistry {
         };
 
         let mut cancel_rx = ctx.cancel_rx.clone();
-        let connect_fut = tokio::task::spawn_blocking(move || {
+        let host = entry.host.clone();
+        let port = entry.port;
+        let check_fut = async move {
             let start = Instant::now();
-            let addrs: Vec<_> = match (entry.host.as_str(), entry.port).to_socket_addrs() {
+            let addrs: Vec<_> = match tokio::net::lookup_host((host.as_str(), port)).await {
                 Ok(iter) => iter.collect(),
                 Err(err) => {
                     return (
@@ -409,24 +445,29 @@ impl AdapterRegistry {
             let per_addr_timeout = Duration::from_secs(3);
             let mut last_err = String::from("Connection failed");
             for addr in addrs {
-                match TcpStream::connect_timeout(&addr, per_addr_timeout) {
-                    Ok(_) => {
+                match tokio::time::timeout(per_addr_timeout, tokio::net::TcpStream::connect(&addr))
+                    .await
+                {
+                    Ok(Ok(_)) => {
                         let ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(0);
                         return (true, ms, "connected".to_owned());
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         last_err = err.to_string();
+                    }
+                    Err(_) => {
+                        last_err = format!("TCP connect to {addr} timed out");
                     }
                 }
             }
             let ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(0);
             (false, ms, last_err)
-        });
+        };
 
         tokio::select! {
-            res = tokio::time::timeout(timeout, connect_fut) => {
+            res = tokio::time::timeout(timeout, check_fut) => {
                 match res {
-                    Ok(Ok((reachable, latency_ms, detail))) => Ok(ok_result(
+                    Ok((reachable, latency_ms, detail)) => Ok(ok_result(
                         ctx.request_id,
                         vec![
                             arg_string("check_id", check_id),
@@ -435,7 +476,6 @@ impl AdapterRegistry {
                             arg_string("detail", detail),
                         ],
                     )),
-                    Ok(Err(_)) => Ok(status_result(ctx.request_id, pb::Status::Failed)),
                     Err(_) => Ok(status_result(ctx.request_id, pb::Status::TimedOut)),
                 }
             }
@@ -445,76 +485,25 @@ impl AdapterRegistry {
         }
     }
 
-    async fn run_service_status(
-        &self,
-        args: &[pb::Arg],
-        timeout: Duration,
-        ctx: &ExecutionContext<'_>,
-    ) -> Result<pb::Result, AdapterFailure> {
-        let service_id = get_str_arg(args, "service_id")?;
-        let Some(entry) = self.allowlists.find_service(service_id) else {
-            return Err(AdapterFailure::new(
-                pb::ErrorCode::InvalidArgs,
-                "Unknown service identifier.",
-            ));
-        };
-        if !entry.has_safe_unit_name() {
-            return Err(AdapterFailure::new(
-                pb::ErrorCode::InvalidArgs,
-                "Invalid service unit configuration.",
-            ));
-        }
-
-        let mut spec = CommandSpec::new("systemctl");
-        if entry.user_unit {
-            spec = spec.arg("--user");
-        }
-        spec = spec.args(["status", "--no-pager", "--"]).arg(&entry.unit);
-
-        let outcome = self
-            .executor
-            .run(&spec, timeout, true, ctx.cancel_rx.clone())
-            .await
-            .map_err(map_process_err)?;
-
-        match outcome.status {
-            ProcessStatus::Exited(code) => {
-                let summary = outcome
-                    .stdout
-                    .lines()
-                    .take(4)
-                    .collect::<Vec<_>>()
-                    .join(" | ");
-                let summary = truncate_utf8(&summary, 512).to_owned();
-                Ok(ok_result(
-                    ctx.request_id,
-                    vec![
-                        arg_string("service_id", service_id),
-                        arg_string("unit", &entry.unit),
-                        arg_bool("active", code == 0),
-                        arg_int("exit_code", i64::from(code)),
-                        arg_string("summary", summary),
-                    ],
-                ))
-            }
-            ProcessStatus::TimedOut => Ok(status_result(ctx.request_id, pb::Status::TimedOut)),
-            ProcessStatus::Cancelled => Ok(status_result(ctx.request_id, pb::Status::Cancelled)),
-        }
-    }
-
-    fn run_files_search(
+    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+    pub(crate) fn run_files_search(
         &self,
         args: &[pb::Arg],
         ctx: &ExecutionContext<'_>,
     ) -> Result<pb::Result, AdapterFailure> {
         let query = get_str_arg(args, "query")?.to_lowercase();
-        let folder_id = args.iter().find(|a| a.name == "folder_id").and_then(|a| {
-            if let Some(pb::arg::Value::StringValue(s)) = &a.value {
-                Some(s.as_str())
-            } else {
-                None
-            }
-        });
+        let folder_id = match args.iter().find(|a| a.name == "folder_id") {
+            Some(a) => match &a.value {
+                Some(pb::arg::Value::StringValue(s)) => Some(s.as_str()),
+                _ => {
+                    return Err(AdapterFailure::new(
+                        pb::ErrorCode::InvalidArgs,
+                        "Argument `folder_id` must be a string.",
+                    ));
+                }
+            },
+            None => None,
+        };
         let limit = get_int_arg(args, "limit")?.clamp(1, 100) as usize;
 
         let roots: Vec<PathBuf> = if let Some(fid) = folder_id {
@@ -533,11 +522,12 @@ impl AdapterRegistry {
                 .collect()
         };
 
-        let mut matches = Vec::new();
-        let now_ms = ctx.clock.now_ms();
-        let mut store = ctx.file_refs.lock().expect("file_refs mutex poisoned");
+        const MAX_ENTRIES_SCANNED: usize = 10_000;
+        let mut found: Vec<(PathBuf, FileIdentity, String, u64, i64)> = Vec::new();
+        let mut scanned = 0usize;
+        let mut cancelled = false;
 
-        for root in roots {
+        'roots: for root in roots {
             let Ok(canon_root) = std::fs::canonicalize(&root) else {
                 continue;
             };
@@ -548,15 +538,24 @@ impl AdapterRegistry {
             queue.push_back((canon_root.clone(), 0usize));
 
             while let Some((dir, depth)) = queue.pop_front() {
-                if matches.len() >= limit {
-                    break;
+                if found.len() >= limit || scanned >= MAX_ENTRIES_SCANNED {
+                    break 'roots;
+                }
+                if *ctx.cancel_rx.borrow() {
+                    cancelled = true;
+                    break 'roots;
                 }
                 let Ok(entries) = std::fs::read_dir(&dir) else {
                     continue;
                 };
                 for entry in entries.filter_map(Result::ok) {
-                    if matches.len() >= limit {
-                        break;
+                    if found.len() >= limit || scanned >= MAX_ENTRIES_SCANNED {
+                        break 'roots;
+                    }
+                    scanned += 1;
+                    if scanned.is_multiple_of(256) && *ctx.cancel_rx.borrow() {
+                        cancelled = true;
+                        break 'roots;
                     }
                     let path = entry.path();
                     let Ok(meta) = std::fs::symlink_metadata(&path) else {
@@ -592,26 +591,42 @@ impl AdapterRegistry {
                     else {
                         continue;
                     };
-                    let Ok(file_ref) =
-                        store.issue(ctx.controller_node_id, canon_file, identity, now_ms)
-                    else {
-                        continue;
-                    };
                     let modified_unix_ms = meta
                         .modified()
                         .ok()
                         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                         .and_then(|d| i64::try_from(d.as_millis()).ok())
                         .unwrap_or(0);
-
-                    matches.push(pb::FileEntry {
-                        file_ref: file_ref.to_vec(),
-                        name: name.to_owned(),
-                        size: meta.len(),
+                    found.push((
+                        canon_file,
+                        identity,
+                        name.to_owned(),
+                        meta.len(),
                         modified_unix_ms,
-                    });
+                    ));
                 }
             }
+        }
+
+        if cancelled {
+            return Ok(status_result(ctx.request_id, pb::Status::Cancelled));
+        }
+
+        // Acquire `file_refs` only after the filesystem walk completes.
+        let now_ms = ctx.clock.now_ms();
+        let mut store = ctx.file_refs.lock().expect("file_refs mutex poisoned");
+        let mut matches = Vec::with_capacity(found.len());
+        for (canon_file, identity, name, size, modified_unix_ms) in found {
+            let Ok(file_ref) = store.issue(ctx.controller_node_id, canon_file, identity, now_ms)
+            else {
+                continue;
+            };
+            matches.push(pb::FileEntry {
+                file_ref: file_ref.to_vec(),
+                name,
+                size,
+                modified_unix_ms,
+            });
         }
 
         Ok(pb::Result {
@@ -624,36 +639,8 @@ impl AdapterRegistry {
         })
     }
 
-    async fn run_files_trash(
-        &self,
-        args: &[pb::Arg],
-        timeout: Duration,
-        ctx: &ExecutionContext<'_>,
-    ) -> Result<pb::Result, AdapterFailure> {
-        let token = extract_file_ref(args)?;
-        let entry = {
-            let mut store = ctx.file_refs.lock().expect("file_refs mutex poisoned");
-            store
-                .consume_and_validate(
-                    &ctx.controller_node_id,
-                    &token,
-                    ctx.clock.now_ms(),
-                    &self.allowlists.trash_dirs,
-                )
-                .map_err(map_file_ref_err)?
-        };
-
-        let path_str = entry.canonical_path.to_string_lossy().into_owned();
-        let spec = CommandSpec::new("gio").args(["trash", "--"]).arg(path_str);
-        let outcome = self
-            .executor
-            .run(&spec, timeout, true, ctx.cancel_rx.clone())
-            .await
-            .map_err(map_process_err)?;
-        Ok(map_outcome_to_result(ctx.request_id, outcome))
-    }
-
-    fn run_files_delete(
+    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+    pub(crate) fn run_files_delete(
         &self,
         args: &[pb::Arg],
         ctx: &ExecutionContext<'_>,
@@ -671,23 +658,92 @@ impl AdapterRegistry {
                 .map_err(map_file_ref_err)?
         };
 
-        // Re-verify single regular file identity immediately before unlink.
-        let current = FileIdentity::from_regular_file_no_follow(&entry.canonical_path)
-            .map_err(map_file_ref_err)?;
-        if current != entry.identity {
-            return Err(AdapterFailure::new(
-                pb::ErrorCode::Denied,
-                "Target file changed before deletion.",
-            ));
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, fstat, openat, unlinkat};
+            let Some(parent) = entry.canonical_path.parent() else {
+                return Err(AdapterFailure::new(
+                    pb::ErrorCode::Denied,
+                    "Target file has no valid parent directory.",
+                ));
+            };
+            let Some(file_name) = entry.canonical_path.file_name() else {
+                return Err(AdapterFailure::new(
+                    pb::ErrorCode::Denied,
+                    "Target file has no valid file name.",
+                ));
+            };
+            let parent_fd = openat(
+                CWD,
+                parent,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map_err(|err| {
+                AdapterFailure::new(
+                    pb::ErrorCode::Denied,
+                    format!("Could not open parent directory safely: {err}"),
+                )
+            })?;
+            let file_fd = openat(
+                &parent_fd,
+                file_name,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map_err(|err| {
+                AdapterFailure::new(
+                    pb::ErrorCode::Denied,
+                    format!("Could not open target file safely: {err}"),
+                )
+            })?;
+            let stat = fstat(&file_fd).map_err(|err| {
+                AdapterFailure::new(
+                    pb::ErrorCode::Denied,
+                    format!("Could not verify target file metadata: {err}"),
+                )
+            })?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+                || stat.st_dev != entry.identity.dev
+                || stat.st_ino != entry.identity.ino
+            {
+                return Err(AdapterFailure::new(
+                    pb::ErrorCode::Denied,
+                    "Target file changed before deletion.",
+                ));
+            }
+            drop(file_fd);
+            match unlinkat(&parent_fd, file_name, AtFlags::empty()) {
+                Ok(()) => Ok(status_result(ctx.request_id, pb::Status::Ok)),
+                Err(err) => Err(AdapterFailure::new(
+                    pb::ErrorCode::Denied,
+                    format!("Could not delete target file: {err}"),
+                )),
+            }
         }
-
-        match std::fs::remove_file(&entry.canonical_path) {
-            Ok(()) => Ok(status_result(ctx.request_id, pb::Status::Ok)),
-            Err(_) => Ok(status_result(ctx.request_id, pb::Status::Failed)),
+        #[cfg(not(unix))]
+        {
+            // Re-verify single regular file identity immediately before unlink.
+            let current = FileIdentity::from_regular_file_no_follow(&entry.canonical_path)
+                .map_err(map_file_ref_err)?;
+            if current != entry.identity {
+                return Err(AdapterFailure::new(
+                    pb::ErrorCode::Denied,
+                    "Target file changed before deletion.",
+                ));
+            }
+            match std::fs::remove_file(&entry.canonical_path) {
+                Ok(()) => Ok(status_result(ctx.request_id, pb::Status::Ok)),
+                Err(err) => Err(AdapterFailure::new(
+                    pb::ErrorCode::Denied,
+                    format!("Could not delete target file: {err}"),
+                )),
+            }
         }
     }
 
-    fn run_app_list(&self, ctx: &ExecutionContext<'_>) -> pb::Result {
+    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+    pub(crate) fn run_app_list(&self, ctx: &ExecutionContext<'_>) -> pb::Result {
         let items = self
             .allowlists
             .apps
@@ -706,400 +762,9 @@ impl AdapterRegistry {
             pending_request_ids: Vec::new(),
         }
     }
-
-    async fn run_app_launch(
-        &self,
-        args: &[pb::Arg],
-        ctx: &ExecutionContext<'_>,
-    ) -> Result<pb::Result, AdapterFailure> {
-        let app_id = get_str_arg(args, "app_id")?;
-        let Some(entry) = self.allowlists.find_app(app_id) else {
-            return Err(AdapterFailure::new(
-                pb::ErrorCode::InvalidArgs,
-                "Unknown application identifier.",
-            ));
-        };
-        let spec = CommandSpec::new(&entry.exec).args(entry.args.iter().cloned());
-        let outcome = self
-            .executor
-            .spawn_check(&spec, Duration::from_millis(200), ctx.cancel_rx.clone())
-            .await
-            .map_err(map_process_err)?;
-        Ok(map_outcome_to_result(ctx.request_id, outcome))
-    }
-
-    async fn run_app_close(
-        &self,
-        args: &[pb::Arg],
-        timeout: Duration,
-        ctx: &ExecutionContext<'_>,
-    ) -> Result<pb::Result, AdapterFailure> {
-        let app_id = get_str_arg(args, "app_id")?;
-        let Some(entry) = self.allowlists.find_app(app_id) else {
-            return Err(AdapterFailure::new(
-                pb::ErrorCode::InvalidArgs,
-                "Unknown application identifier.",
-            ));
-        };
-        let proc_name = entry
-            .process_name
-            .as_deref()
-            .unwrap_or_else(|| {
-                Path::new(&entry.exec)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(entry.exec.as_str())
-            })
-            .to_owned();
-
-        let spec = CommandSpec::new("pkill").args(["-TERM", "-x", "--", &proc_name]);
-        let outcome = self
-            .executor
-            .run(&spec, timeout, true, ctx.cancel_rx.clone())
-            .await
-            .map_err(map_process_err)?;
-
-        match outcome.status {
-            ProcessStatus::Exited(0) => {
-                Ok(ok_result(ctx.request_id, vec![arg_bool("closed", true)]))
-            }
-            ProcessStatus::Exited(1) => {
-                Ok(ok_result(ctx.request_id, vec![arg_bool("closed", false)]))
-            }
-            ProcessStatus::Exited(_) => Ok(status_result(ctx.request_id, pb::Status::Failed)),
-            ProcessStatus::TimedOut => Ok(status_result(ctx.request_id, pb::Status::TimedOut)),
-            ProcessStatus::Cancelled => Ok(status_result(ctx.request_id, pb::Status::Cancelled)),
-        }
-    }
-
-    async fn run_audio_mute(
-        &self,
-        args: &[pb::Arg],
-        timeout: Duration,
-        ctx: &ExecutionContext<'_>,
-    ) -> Result<pb::Result, AdapterFailure> {
-        let muted = get_bool_arg(args, "muted")?;
-        let val = if muted { "1" } else { "0" };
-        let wpctl = CommandSpec::new("wpctl").args(["set-mute", "@DEFAULT_AUDIO_SINK@", val]);
-        let pactl = CommandSpec::new("pactl").args(["set-sink-mute", "@DEFAULT_SINK@", val]);
-        self.run_with_fallback(&wpctl, &pactl, timeout, ctx).await
-    }
-
-    async fn run_audio_volume_set(
-        &self,
-        args: &[pb::Arg],
-        timeout: Duration,
-        ctx: &ExecutionContext<'_>,
-    ) -> Result<pb::Result, AdapterFailure> {
-        let percent = get_int_arg(args, "percent")?.clamp(0, 100);
-        let pct_arg = format!("{percent}%");
-        let wpctl =
-            CommandSpec::new("wpctl").args(["set-volume", "@DEFAULT_AUDIO_SINK@", &pct_arg]);
-        let pactl = CommandSpec::new("pactl").args(["set-sink-volume", "@DEFAULT_SINK@", &pct_arg]);
-        self.run_with_fallback(&wpctl, &pactl, timeout, ctx).await
-    }
-
-    async fn run_audio_volume_step(
-        &self,
-        args: &[pb::Arg],
-        timeout: Duration,
-        ctx: &ExecutionContext<'_>,
-    ) -> Result<pb::Result, AdapterFailure> {
-        let delta = get_int_arg(args, "delta")?.clamp(-100, 100);
-        if delta == 0 {
-            return Ok(status_result(ctx.request_id, pb::Status::Ok));
-        }
-        let wpctl_arg = if delta > 0 {
-            format!("{delta}%+")
-        } else {
-            format!("{}%-", delta.abs())
-        };
-        let pactl_arg = if delta > 0 {
-            format!("+{delta}%")
-        } else {
-            format!("{delta}%")
-        };
-        let wpctl = CommandSpec::new("wpctl").args([
-            "set-volume",
-            "-l",
-            "1.0",
-            "@DEFAULT_AUDIO_SINK@",
-            &wpctl_arg,
-        ]);
-        let pactl =
-            CommandSpec::new("pactl").args(["set-sink-volume", "@DEFAULT_SINK@", &pactl_arg]);
-        self.run_with_fallback(&wpctl, &pactl, timeout, ctx).await
-    }
-
-    async fn run_with_fallback(
-        &self,
-        primary: &CommandSpec,
-        fallback: &CommandSpec,
-        timeout: Duration,
-        ctx: &ExecutionContext<'_>,
-    ) -> Result<pb::Result, AdapterFailure> {
-        match self
-            .executor
-            .run(primary, timeout, true, ctx.cancel_rx.clone())
-            .await
-        {
-            Ok(outcome) => Ok(map_outcome_to_result(ctx.request_id, outcome)),
-            Err(ProcessError::Spawn { source, .. })
-                if source.kind() == std::io::ErrorKind::NotFound =>
-            {
-                let outcome = self
-                    .executor
-                    .run(fallback, timeout, true, ctx.cancel_rx.clone())
-                    .await
-                    .map_err(map_process_err)?;
-                Ok(map_outcome_to_result(ctx.request_id, outcome))
-            }
-            Err(err) => Err(map_process_err(err)),
-        }
-    }
-
-    async fn run_playerctl(
-        &self,
-        subcmd: &str,
-        timeout: Duration,
-        ctx: &ExecutionContext<'_>,
-    ) -> Result<pb::Result, AdapterFailure> {
-        let spec = CommandSpec::new("playerctl").arg(subcmd);
-        let outcome = self
-            .executor
-            .run(&spec, timeout, true, ctx.cancel_rx.clone())
-            .await
-            .map_err(map_process_err)?;
-        Ok(map_outcome_to_result(ctx.request_id, outcome))
-    }
-
-    async fn run_brightness_set(
-        &self,
-        args: &[pb::Arg],
-        timeout: Duration,
-        ctx: &ExecutionContext<'_>,
-    ) -> Result<pb::Result, AdapterFailure> {
-        let percent = get_int_arg(args, "percent")?.clamp(1, 100);
-        let spec = CommandSpec::new("brightnessctl").args(["set", &format!("{percent}%")]);
-        let outcome = self
-            .executor
-            .run(&spec, timeout, true, ctx.cancel_rx.clone())
-            .await
-            .map_err(map_process_err)?;
-        Ok(map_outcome_to_result(ctx.request_id, outcome))
-    }
-
-    async fn run_notify_show(
-        &self,
-        args: &[pb::Arg],
-        timeout: Duration,
-        ctx: &ExecutionContext<'_>,
-    ) -> Result<pb::Result, AdapterFailure> {
-        let raw_text = get_str_arg(args, "text")?;
-        // Treat notification text strictly as inert data: strip control characters and pass after `--`.
-        let sanitized: String = raw_text
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect();
-        let spec =
-            CommandSpec::new("notify-send").args(["--app-name=Ofo", "--", "Ofo", sanitized.trim()]);
-        let outcome = self
-            .executor
-            .run(&spec, timeout, true, ctx.cancel_rx.clone())
-            .await
-            .map_err(map_process_err)?;
-        Ok(map_outcome_to_result(ctx.request_id, outcome))
-    }
-
-    async fn run_session_lock(
-        &self,
-        timeout: Duration,
-        ctx: &ExecutionContext<'_>,
-    ) -> Result<pb::Result, AdapterFailure> {
-        let spec = CommandSpec::new("loginctl").arg("lock-session");
-        let outcome = self
-            .executor
-            .run(&spec, timeout, true, ctx.cancel_rx.clone())
-            .await
-            .map_err(map_process_err)?;
-        Ok(map_outcome_to_result(ctx.request_id, outcome))
-    }
-
-    async fn run_device_ring(
-        &self,
-        args: &[pb::Arg],
-        timeout: Duration,
-        ctx: &ExecutionContext<'_>,
-    ) -> Result<pb::Result, AdapterFailure> {
-        let seconds = get_int_arg(args, "seconds")?.clamp(1, 60);
-        let ring_timeout = timeout.min(Duration::from_secs(seconds as u64));
-        let spec =
-            CommandSpec::new("canberra-gtk-play").args(["--id=phone-incoming-call", "--loop=60"]);
-        let outcome = self
-            .executor
-            .run(&spec, ring_timeout, true, ctx.cancel_rx.clone())
-            .await
-            .map_err(map_process_err)?;
-        Ok(map_outcome_to_result(ctx.request_id, outcome))
-    }
-
-    async fn run_power(
-        &self,
-        verb: &str,
-        timeout: Duration,
-        ctx: &ExecutionContext<'_>,
-    ) -> Result<pb::Result, AdapterFailure> {
-        if !self.polkit.is_power_rule_active() {
-            return Err(AdapterFailure::new(
-                pb::ErrorCode::Denied,
-                "Power control is disabled because the local polkit rule is not active.",
-            ));
-        }
-        let spec = CommandSpec::new("systemctl").arg(verb);
-        let outcome = self
-            .executor
-            .run(&spec, timeout, true, ctx.cancel_rx.clone())
-            .await
-            .map_err(map_process_err)?;
-        Ok(map_outcome_to_result(ctx.request_id, outcome))
-    }
 }
 
-fn ok_result(request_id: &[u8], values: Vec<pb::Arg>) -> pb::Result {
-    pb::Result {
-        request_id: request_id.to_vec(),
-        status: pb::Status::Ok as i32,
-        values,
-        files: Vec::new(),
-        items: Vec::new(),
-        pending_request_ids: Vec::new(),
-    }
-}
-
-fn status_result(request_id: &[u8], status: pb::Status) -> pb::Result {
-    pb::Result {
-        request_id: request_id.to_vec(),
-        status: status as i32,
-        values: Vec::new(),
-        files: Vec::new(),
-        items: Vec::new(),
-        pending_request_ids: Vec::new(),
-    }
-}
-
-fn map_outcome_to_result(request_id: &[u8], outcome: ProcessOutcome) -> pb::Result {
-    let status = match outcome.status {
-        ProcessStatus::Exited(0) => pb::Status::Ok,
-        ProcessStatus::Exited(_) => pb::Status::Failed,
-        ProcessStatus::TimedOut => pb::Status::TimedOut,
-        ProcessStatus::Cancelled => pb::Status::Cancelled,
-    };
-    status_result(request_id, status)
-}
-
-fn map_process_err(err: ProcessError) -> AdapterFailure {
-    AdapterFailure::new(
-        pb::ErrorCode::Denied,
-        format!("Action could not run on this target: {err}"),
-    )
-}
-
-fn map_file_ref_err(err: FileRefError) -> AdapterFailure {
-    let code = match err {
-        FileRefError::NotFound | FileRefError::Expired => pb::ErrorCode::InvalidArgs,
-        FileRefError::OutsideAllowlist
-        | FileRefError::DirectoryNotAllowed
-        | FileRefError::NotRegularFile
-        | FileRefError::IdentityMismatch
-        | FileRefError::FileUnavailable => pb::ErrorCode::Denied,
-        FileRefError::RngFailed => pb::ErrorCode::Denied,
-    };
-    AdapterFailure::new(code, err.to_string())
-}
-
-fn extract_file_ref(args: &[pb::Arg]) -> Result<[u8; 16], AdapterFailure> {
-    let raw = args
-        .iter()
-        .find(|a| a.name == "file_ref")
-        .and_then(|a| match &a.value {
-            Some(pb::arg::Value::BytesValue(b)) => Some(b.as_slice()),
-            _ => None,
-        })
-        .ok_or_else(|| AdapterFailure::new(pb::ErrorCode::InvalidArgs, "Missing file_ref."))?;
-    <[u8; 16]>::try_from(raw).map_err(|_| {
-        AdapterFailure::new(
-            pb::ErrorCode::InvalidArgs,
-            "Invalid file_ref length; expected 16 bytes.",
-        )
-    })
-}
-
-fn get_str_arg<'a>(args: &'a [pb::Arg], name: &str) -> Result<&'a str, AdapterFailure> {
-    args.iter()
-        .find(|a| a.name == name)
-        .and_then(|a| match &a.value {
-            Some(pb::arg::Value::StringValue(s)) => Some(s.as_str()),
-            _ => None,
-        })
-        .ok_or_else(|| {
-            AdapterFailure::new(
-                pb::ErrorCode::InvalidArgs,
-                format!("Missing string argument `{name}`."),
-            )
-        })
-}
-
-fn get_int_arg(args: &[pb::Arg], name: &str) -> Result<i64, AdapterFailure> {
-    args.iter()
-        .find(|a| a.name == name)
-        .and_then(|a| match &a.value {
-            Some(pb::arg::Value::IntValue(n)) => Some(*n),
-            _ => None,
-        })
-        .ok_or_else(|| {
-            AdapterFailure::new(
-                pb::ErrorCode::InvalidArgs,
-                format!("Missing integer argument `{name}`."),
-            )
-        })
-}
-
-fn get_bool_arg(args: &[pb::Arg], name: &str) -> Result<bool, AdapterFailure> {
-    args.iter()
-        .find(|a| a.name == name)
-        .and_then(|a| match &a.value {
-            Some(pb::arg::Value::BoolValue(b)) => Some(*b),
-            _ => None,
-        })
-        .ok_or_else(|| {
-            AdapterFailure::new(
-                pb::ErrorCode::InvalidArgs,
-                format!("Missing boolean argument `{name}`."),
-            )
-        })
-}
-
-fn arg_string(name: &str, val: impl Into<String>) -> pb::Arg {
-    pb::Arg {
-        name: name.to_owned(),
-        value: Some(pb::arg::Value::StringValue(val.into())),
-    }
-}
-
-fn arg_int(name: &str, val: i64) -> pb::Arg {
-    pb::Arg {
-        name: name.to_owned(),
-        value: Some(pb::arg::Value::IntValue(val)),
-    }
-}
-
-fn arg_bool(name: &str, val: bool) -> pb::Arg {
-    pb::Arg {
-        name: name.to_owned(),
-        value: Some(pb::arg::Value::BoolValue(val)),
-    }
-}
-
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn parse_meminfo(path: &Path) -> (i64, i64) {
     let Ok(contents) = std::fs::read_to_string(path) else {
         return (0, 0);
@@ -1120,6 +785,7 @@ fn parse_meminfo(path: &Path) -> (i64, i64) {
     (total_kb.saturating_mul(1024), avail.saturating_mul(1024))
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn parse_kb_value(rest: &str) -> i64 {
     rest.split_whitespace()
         .next()
@@ -1127,6 +793,7 @@ fn parse_kb_value(rest: &str) -> i64 {
         .unwrap_or(0)
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn parse_uptime_seconds(path: &Path) -> i64 {
     let Ok(contents) = std::fs::read_to_string(path) else {
         return 0;
@@ -1135,33 +802,179 @@ fn parse_uptime_seconds(path: &Path) -> i64 {
         .split_whitespace()
         .next()
         .and_then(|s| s.parse::<f64>().ok())
+        .filter(|secs| secs.is_finite() && *secs >= 0.0)
         .map(|secs| secs as i64)
         .unwrap_or(0)
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn read_disk_stats(path: &Path) -> (i64, i64) {
-    #[cfg(unix)]
-    {
-        let Ok(stat) = rustix::fs::statvfs(path) else {
-            return (0, 0);
-        };
-        let block_size = if stat.f_frsize > 0 {
-            stat.f_frsize
-        } else {
-            stat.f_bsize
-        };
-        let total = i64::try_from(stat.f_blocks.saturating_mul(block_size)).unwrap_or(i64::MAX);
-        let avail = i64::try_from(stat.f_bavail.saturating_mul(block_size)).unwrap_or(i64::MAX);
-        (total, avail)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        (0, 0)
+    let Ok(stat) = rustix::fs::statvfs(path) else {
+        return (0, 0);
+    };
+    let block_size = if stat.f_frsize > 0 {
+        stat.f_frsize
+    } else {
+        stat.f_bsize
+    };
+    let total = i64::try_from(stat.f_blocks.saturating_mul(block_size)).unwrap_or(i64::MAX);
+    let avail = i64::try_from(stat.f_bavail.saturating_mul(block_size)).unwrap_or(i64::MAX);
+    (total, avail)
+}
+
+pub(crate) fn ok_result(request_id: &[u8], values: Vec<pb::Arg>) -> pb::Result {
+    pb::Result {
+        request_id: request_id.to_vec(),
+        status: pb::Status::Ok as i32,
+        values,
+        files: Vec::new(),
+        items: Vec::new(),
+        pending_request_ids: Vec::new(),
     }
 }
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+pub(crate) fn status_result(request_id: &[u8], status: pb::Status) -> pb::Result {
+    pb::Result {
+        request_id: request_id.to_vec(),
+        status: status as i32,
+        values: Vec::new(),
+        files: Vec::new(),
+        items: Vec::new(),
+        pending_request_ids: Vec::new(),
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn map_outcome_to_result(request_id: &[u8], outcome: ProcessOutcome) -> pb::Result {
+    let status = match outcome.status {
+        ProcessStatus::Exited(0) => pb::Status::Ok,
+        ProcessStatus::Exited(_) => pb::Status::Failed,
+        ProcessStatus::TimedOut => pb::Status::TimedOut,
+        ProcessStatus::Cancelled => pb::Status::Cancelled,
+    };
+    status_result(request_id, status)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn map_process_err(err: ProcessError) -> AdapterFailure {
+    match &err {
+        ProcessError::Spawn { source, program }
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            AdapterFailure::new(
+                pb::ErrorCode::UnknownCapability,
+                format!("Required system tool `{program}` is not installed on this target."),
+            )
+        }
+        _ => AdapterFailure::new(
+            pb::ErrorCode::Denied,
+            format!("Action could not run on this target: {err}"),
+        ),
+    }
+}
+
+pub(crate) fn map_file_ref_err(err: FileRefError) -> AdapterFailure {
+    let code = match err {
+        FileRefError::NotFound | FileRefError::Expired => pb::ErrorCode::InvalidArgs,
+        FileRefError::OutsideAllowlist
+        | FileRefError::DirectoryNotAllowed
+        | FileRefError::NotRegularFile
+        | FileRefError::IdentityMismatch
+        | FileRefError::FileUnavailable => pb::ErrorCode::Denied,
+        FileRefError::RngFailed => pb::ErrorCode::Denied,
+    };
+    AdapterFailure::new(code, err.to_string())
+}
+
+pub(crate) fn extract_file_ref(args: &[pb::Arg]) -> Result<[u8; 16], AdapterFailure> {
+    let raw = args
+        .iter()
+        .find(|a| a.name == "file_ref")
+        .and_then(|a| match &a.value {
+            Some(pb::arg::Value::BytesValue(b)) => Some(b.as_slice()),
+            _ => None,
+        })
+        .ok_or_else(|| AdapterFailure::new(pb::ErrorCode::InvalidArgs, "Missing file_ref."))?;
+    <[u8; 16]>::try_from(raw).map_err(|_| {
+        AdapterFailure::new(
+            pb::ErrorCode::InvalidArgs,
+            "Invalid file_ref length; expected 16 bytes.",
+        )
+    })
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn get_str_arg<'a>(args: &'a [pb::Arg], name: &str) -> Result<&'a str, AdapterFailure> {
+    args.iter()
+        .find(|a| a.name == name)
+        .and_then(|a| match &a.value {
+            Some(pb::arg::Value::StringValue(s)) => Some(s.as_str()),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            AdapterFailure::new(
+                pb::ErrorCode::InvalidArgs,
+                format!("Missing string argument `{name}`."),
+            )
+        })
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn get_int_arg(args: &[pb::Arg], name: &str) -> Result<i64, AdapterFailure> {
+    args.iter()
+        .find(|a| a.name == name)
+        .and_then(|a| match &a.value {
+            Some(pb::arg::Value::IntValue(n)) => Some(*n),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            AdapterFailure::new(
+                pb::ErrorCode::InvalidArgs,
+                format!("Missing integer argument `{name}`."),
+            )
+        })
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn get_bool_arg(args: &[pb::Arg], name: &str) -> Result<bool, AdapterFailure> {
+    args.iter()
+        .find(|a| a.name == name)
+        .and_then(|a| match &a.value {
+            Some(pb::arg::Value::BoolValue(b)) => Some(*b),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            AdapterFailure::new(
+                pb::ErrorCode::InvalidArgs,
+                format!("Missing boolean argument `{name}`."),
+            )
+        })
+}
+
+pub(crate) fn arg_string(name: &str, val: impl Into<String>) -> pb::Arg {
+    pb::Arg {
+        name: name.to_owned(),
+        value: Some(pb::arg::Value::StringValue(val.into())),
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn arg_int(name: &str, val: i64) -> pb::Arg {
+    pb::Arg {
+        name: name.to_owned(),
+        value: Some(pb::arg::Value::IntValue(val)),
+    }
+}
+
+pub(crate) fn arg_bool(name: &str, val: bool) -> pb::Arg {
+    pb::Arg {
+        name: name.to_owned(),
+        value: Some(pb::arg::Value::BoolValue(val)),
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }
@@ -1172,7 +985,8 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..idx]
 }
 
-async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
     while !*cancel_rx.borrow() {
         if cancel_rx.changed().await.is_err() {
             std::future::pending::<()>().await;

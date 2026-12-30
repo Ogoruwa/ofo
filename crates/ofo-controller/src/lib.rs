@@ -13,7 +13,7 @@ pub use args::{
 };
 pub use copy::{
     HaltKind, NetworkFailureKind, RefusalReason, format_confirmation, format_halt,
-    format_network_failure, format_refusal, format_success, human_action_noun,
+    format_network_failure, format_refusal, format_success, human_action_done, human_action_noun,
 };
 pub use directory::{PeerDirectory, PeerInfo, ResolvedNode, TargetError, TargetRef};
 pub use linter::{

@@ -37,6 +37,8 @@ fn pair_nodes(controller: &OfoNode, target: &OfoNode) {
             static_pubkey: *t_id.public_key(),
             paired_at_unix_ms: 1_798_156_800_000,
             revoked: false,
+            version: String::new(),
+            platform: String::new(),
         })
         .unwrap();
 
@@ -50,6 +52,8 @@ fn pair_nodes(controller: &OfoNode, target: &OfoNode) {
             static_pubkey: *c_id.public_key(),
             paired_at_unix_ms: 1_798_156_800_000,
             revoked: false,
+            version: String::new(),
+            platform: String::new(),
         })
         .unwrap();
 }
@@ -230,14 +234,12 @@ async fn noise_ik_authenticates_derives_source_node_enforces_default_deny_and_au
         .unwrap()
         .revoke_controller_by_display_id(ctrl_node.identity().display_id())
         .unwrap();
-    session
-        .send_frame(&pb::Frame {
-            freshness_token: None,
-            body: Some(pb::frame::Body::Ping(pb::Ping {})),
-        })
-        .await
-        .unwrap();
-    let after_revoke = session.next_frame().await.unwrap();
+    // No frame is sent: revocation alone must close the session.
+    let after_revoke =
+        tokio::time::timeout(std::time::Duration::from_secs(3), session.next_frame())
+            .await
+            .expect("revoked session was not closed")
+            .unwrap();
     assert!(
         after_revoke.is_none(),
         "expected immediate EOF after revocation, got {after_revoke:?}"
