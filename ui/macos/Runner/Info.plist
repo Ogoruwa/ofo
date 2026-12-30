@@ -4,6 +4,8 @@
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<key>CFBundleDisplayName</key>
+	<string>Ọfọ Ozi</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIconFile</key>
@@ -28,5 +30,17 @@
 	<string>MainMenu</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+
+	<!-- Required permissions for Ofo -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Ọfọ needs microphone access to listen for your voice commands.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Ọfọ needs local network access to discover and securely pair with your other devices.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_ofo._tcp</string>
+	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>Ọfọ needs camera access to scan QR codes for device pairing.</string>
 </dict>
 </plist>

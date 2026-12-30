@@ -1,0 +1,10 @@
+import "package:ofo_ozi/bridge/ofo_bridge.dart";
+import "package:ofo_ozi/bridge/stub_bridge.dart";
+
+OfoBridge createPlatformBridge({
+  String? controlSocketPath,
+  String? adminSocketPath,
+  Uri? webSocketEndpoint,
+}) {
+  return StubOfoBridge();
+}

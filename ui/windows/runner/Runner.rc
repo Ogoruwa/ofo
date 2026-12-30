@@ -90,12 +90,12 @@ BEGIN
         BLOCK "040904e4"
         BEGIN
             VALUE "CompanyName", "org.ofo" "\0"
-            VALUE "FileDescription", "ofo_ozi" "\0"
+            VALUE "FileDescription", "Ọfọ Ozi" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
             VALUE "InternalName", "ofo_ozi" "\0"
             VALUE "LegalCopyright", "Copyright (C) 2026 org.ofo. All rights reserved." "\0"
             VALUE "OriginalFilename", "ofo_ozi.exe" "\0"
-            VALUE "ProductName", "ofo_ozi" "\0"
+            VALUE "ProductName", "Ọfọ Ozi" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

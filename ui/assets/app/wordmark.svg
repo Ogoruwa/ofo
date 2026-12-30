@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="288" height="200" viewBox="74 0 720 500" xmlns:c2pa="http://c2pa.org/manifest">
+<g transform="translate(225 285)" fill="none" stroke="#E5A93C">
+    <circle r="96" stroke-width="38"/>
+    <path stroke-width="13" d="M14-57A59 59 0 0 1 14 57M-14 57A59 59 0 0 1-14-57"/>
+    <path stroke-width="10" d="M-96 0h37M59 0h37"/>
+    <g fill="#E5A93C" stroke="none"><circle cx="-59" r="12"/><circle cx="59" r="12"/></g>
+  </g>
+  <g transform="translate(643 285)" fill="none" stroke="#E5A93C">
+    <circle r="96" stroke-width="38"/>
+    <path stroke-width="13" d="M14-57A59 59 0 0 1 14 57M-14 57A59 59 0 0 1-14-57"/>
+    <path stroke-width="10" d="M-96 0h37M59 0h37"/>
+    <g fill="#E5A93C" stroke="none"><circle cx="-59" r="12"/><circle cx="59" r="12"/></g>
+  </g>
+  <!-- f as the staff -->
+  <g fill="#E5A93C">
+    <path d="M400 400L388 140C386 68 434 32 492 32C530 32 558 46 572 68L537 122C525 104 510 98 496 100C474 102 466 118 465 142L453 400Z"/>
+    <rect x="352" y="180" width="164" height="50" rx="8"/>
+    <rect x="382" y="246" width="89" height="16" rx="8"/>
+    <rect x="386" y="270" width="81" height="16" rx="8"/>
+    <rect x="386" y="374" width="81" height="26" rx="8"/>
+  </g>
+  <path fill="#24241F" d="M420 310h13v13h13v13h-13v18h-13v-18h-13v-13h13z"/>
+  <!-- under-dots -->
+  <circle cx="225" cy="458" r="32" fill="#E5A93C"/>
+  <circle cx="643" cy="458" r="32" fill="#E5A93C"/>
+</svg>

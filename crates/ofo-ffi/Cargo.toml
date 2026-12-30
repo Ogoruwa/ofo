@@ -1,0 +1,50 @@
+[package]
+name = "ofo-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[features]
+default = ["controller", "target"]
+controller = []
+target = []
+voice-sherpa = [
+    "controller",
+    "dep:ndk-context",
+    "dep:sherpa-onnx",
+    "ofo-voice/cpal-host",
+    "libofo_node/voice-sherpa",
+]
+
+[dependencies]
+anyhow = "1"
+blake3.workspace = true
+data-encoding.workspace = true
+flutter_rust_bridge = { version = "=2.13.0", default-features = false, features = ["rust-async", "anyhow", "thread-pool", "portable-atomic", "dart-opaque"] }
+getrandom.workspace = true
+hex.workspace = true
+hmac = "0.13"
+libofo_node = { path = "../libofo_node", features = ["voice"] }
+ofo-catalog = { path = "../ofo-catalog" }
+ofo-controller = { path = "../ofo-controller" }
+ofo-keyring = { path = "../ofo-keyring" }
+ofo-proto = { path = "../ofo-proto" }
+ofo-target = { path = "../ofo-target" }
+ofo-voice = { path = "../ofo-voice" }
+serde_json.workspace = true
+sha1 = "0.11"
+sherpa-onnx = { version = "=2.0.4", default-features = false, optional = true }
+subtle = "2.6"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22"
+ndk-context = { version = "0.1", optional = true }
