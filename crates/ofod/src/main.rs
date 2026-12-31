@@ -170,11 +170,7 @@ impl OfodCommandHandler {
             && let Ok(peers) = cdb.list_peers(false)
         {
             for p in peers {
-                let display_name = if p.name.trim().is_empty() {
-                    libofo_node::format_peer_label("", &p.display_id)
-                } else {
-                    p.name
-                };
+                let display_name = libofo_node::peer_label_or_short(&p.name, &p.display_id);
                 dir.upsert_peer(ofo_controller::PeerInfo::new(p.node_id, display_name));
             }
         }
@@ -235,16 +231,11 @@ impl OfodCommandHandler {
                         .map(|n| n.node_id.to_vec())
                         .unwrap_or_default(),
                 };
-                if target_node == self_id && resolved.capability != CapabilityId::ControlKill {
-                    let lower = text.to_ascii_lowercase();
-                    let mentions_self = lower.contains("this device")
-                        || lower.contains("my device")
-                        || lower.contains("myself")
-                        || lower.contains("self")
-                        || lower.contains("local");
-                    if !mentions_self {
-                        target_node.clear();
-                    }
+                if target_node == self_id
+                    && resolved.capability != CapabilityId::ControlKill
+                    && !libofo_node::mentions_local_target(text)
+                {
+                    target_node.clear();
                 }
                 let mut meta = cmd.meta.unwrap_or_default();
                 meta.target_node = target_node;
@@ -559,8 +550,8 @@ impl OfodCommandHandler {
             warm,
             neg,
             HappyEyeballsConfig::default(),
-            None,
-            ControllerSessionConfig::default(),
+            libofo_node::cached_peer_manifest_hash(&self.node, peer_id),
+            ControllerSessionConfig::from_settings(&self.node.settings()),
             Arc::new(BoottimeClockSource),
         )
         .await?;
@@ -578,6 +569,7 @@ impl OfodCommandHandler {
         let frame = match self.open_peer_session(&peer_id).await {
             Ok(mut sess) => match sess.send_command(cmd).await {
                 Ok(f) => {
+                    libofo_node::clear_peer_capabilities_if_unknown(&self.node, &peer_id, &f);
                     self.record_remote_challenge(&f, peer_id);
                     f
                 }
@@ -586,6 +578,20 @@ impl OfodCommandHandler {
             Err(err) => Self::map_transport_error(req_id.clone(), err),
         };
         let self_id = *self.node.identity().node_id();
+        let target_label = self
+            .node
+            .controller_db()
+            .and_then(|db| db.get_peer(&peer_id).ok().flatten())
+            .map(|p| libofo_node::peer_label_or_short(&p.name, &p.display_id));
+        let mut frame = frame;
+        if let (Some(label), Some(pb::frame::Body::Result(res))) = (target_label, &mut frame.body)
+            && !res.values.iter().any(|a| a.name == "target_label")
+        {
+            res.values.push(pb::Arg {
+                name: "target_label".to_owned(),
+                value: Some(pb::arg::Value::StringValue(label)),
+            });
+        }
         if let Err(err) = self.audit_outcome(self_id, &cap_name, Self::frame_status_code(&frame)) {
             return vec![Self::error_frame(req_id, pb::ErrorCode::Denied, err)];
         }
@@ -855,7 +861,7 @@ impl LocalCommandHandler for OfodCommandHandler {
                     "Request target_node must be empty or 32 bytes.",
                 )];
             } else if !is_remote_source
-                && target_bytes.is_empty()
+                && (target_bytes.is_empty() || target_bytes == self_id)
                 && let Some(active_id) = self
                     .node
                     .controller_db()
@@ -1206,6 +1212,18 @@ impl NodeRuntime for OfodRuntime {
                 .ok()
                 .and_then(|g| g.as_ref().and_then(|a| a.advertised_instance()))
         })
+    }
+
+    fn remove_controller_otp(&self, controller_node_id: &[u8; 32]) -> Result<(), NodeError> {
+        #[cfg(feature = "target")]
+        if let Some(store) = &self.otp_store {
+            store.remove(controller_node_id).map_err(|e| {
+                NodeError::InvalidArgument(format!("failed to remove OTP secret: {e}"))
+            })?;
+        }
+        #[cfg(not(feature = "target"))]
+        let _ = controller_node_id;
+        Ok(())
     }
 
     fn enroll_otp(&self, controller_id: &str) -> Result<OtpEnrollmentInfo, NodeError> {

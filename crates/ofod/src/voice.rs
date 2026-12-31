@@ -15,8 +15,7 @@ use libofo_node::{
     VoiceStopProcessor,
 };
 use ofo_controller::{
-    IntentPipeline, PeerDirectory, PeerInfo, PipelineOutcome, ResolvedCommand, SessionManager,
-    TargetRef,
+    IntentPipeline, PeerDirectory, PipelineOutcome, ResolvedCommand, SessionManager, TargetRef,
 };
 use ofo_proto::{PROTOCOL_VERSION, pb};
 use ofo_voice::cpal_host;
@@ -292,21 +291,17 @@ impl SherpaVoiceStopProcessor {
             None => None,
         };
 
-        let mut phrases: Vec<&str> = Vec::new();
-        for cap in ofo_catalog::BUILTIN_CAPABILITIES {
-            for tmpl in cap.utterance_templates {
-                if !tmpl.contains('{') {
-                    phrases.push(tmpl);
-                }
-            }
+        let mut phrases = libofo_node::voice::collect_hotword_phrases(runtime.node());
+        if !display_name.trim().is_empty() && !phrases.iter().any(|p| p == &display_name) {
+            phrases.push(display_name);
         }
-        phrases.push(display_name.as_str());
         for name in &peer_names {
-            if !name.trim().is_empty() {
-                phrases.push(name.as_str());
+            if !name.trim().is_empty() && !phrases.iter().any(|p| p == name) {
+                phrases.push(name.clone());
             }
         }
-        let hotwords = compile_hotwords(&phrases, pack.stt.hotwords_score);
+        let phrase_refs: Vec<&str> = phrases.iter().map(String::as_str).collect();
+        let hotwords = compile_hotwords(&phrase_refs, pack.stt.hotwords_score);
 
         let stt = SherpaStreamingStt::from_verified(true, &pack.stt, Some(hotwords))
             .map_err(|e| format!("failed to initialize sherpa-onnx recognizer: {e}"))?;
@@ -366,28 +361,7 @@ fn build_voice_command_frames(resolved: &ResolvedCommand) -> Vec<(Vec<u8>, pb::C
 }
 
 fn build_live_directory(node: &libofo_node::OfoNode) -> PeerDirectory {
-    let self_id = *node.identity().node_id();
-    let mut dir = PeerDirectory::new(
-        self_id,
-        node.identity().display_id(),
-        !node.mode().has_target(),
-    );
-    if let Some(cdb) = node.controller_db()
-        && let Ok(peers) = cdb.list_peers(false)
-    {
-        for p in peers {
-            let phrase = libofo_node::node_id_phrase(&p.node_id);
-            let display_name = if p.name.trim().is_empty() {
-                phrase.clone()
-            } else {
-                p.name
-            };
-            let info = PeerInfo::new(p.node_id, display_name)
-                .with_aliases(vec![phrase, libofo_node::short_node_id(&p.display_id)]);
-            dir.upsert_peer(info);
-        }
-    }
-    dir
+    libofo_node::voice::build_peer_directory(node)
 }
 
 impl VoiceStopProcessor for SherpaVoiceStopProcessor {
@@ -433,6 +407,8 @@ impl VoiceStopProcessor for SherpaVoiceStopProcessor {
                 return;
             };
 
+            let stt_failure_msg =
+                libofo_node::voice::classify_stt_failure(&transcribe_res, vad_ms, stt_ms);
             let utterance = match transcribe_res {
                 Ok(hypotheses) if !hypotheses.is_empty() => Some(UtteranceResult {
                     hypotheses,
@@ -448,7 +424,7 @@ impl VoiceStopProcessor for SherpaVoiceStopProcessor {
                 Ok(_) | Err(_) => None,
             };
 
-            let (stop_res, pending_commands, pending_cancel) = {
+            let (stop_res, pending_resolved, pending_cancel) = {
                 let mut vc = voice.lock().await;
                 let mut sessions_guard = match sessions.lock() {
                     Ok(g) => g,
@@ -456,7 +432,7 @@ impl VoiceStopProcessor for SherpaVoiceStopProcessor {
                 };
                 let live_dir = build_live_directory(runtime.node());
 
-                let mut commands = Vec::new();
+                let mut resolved_cmd = None;
                 let mut cancel_req = None;
                 let res = vc.finish_processing(
                     &mut drained,
@@ -467,7 +443,7 @@ impl VoiceStopProcessor for SherpaVoiceStopProcessor {
                     MIN_TIER2_CONFIDENCE,
                     |output| match &output.outcome {
                         PipelineOutcome::Ready(resolved) => {
-                            commands = build_voice_command_frames(resolved);
+                            resolved_cmd = Some(resolved.clone());
                         }
                         PipelineOutcome::Cancel { .. } => {
                             cancel_req = Some(pb::Cancel {
@@ -477,12 +453,29 @@ impl VoiceStopProcessor for SherpaVoiceStopProcessor {
                         _ => {}
                     },
                 );
-                (res, commands, cancel_req)
+                (res, resolved_cmd, cancel_req)
             };
 
             // Only auto-dispatch when BOTH hypothesis confidence gate and speaker gate passed.
             // Voice never gets a shortcut past Target policy, confirmation, OTP, or audit.db.
             if stop_res.cancelled {
+                return;
+            }
+            if let Some(msg) = stt_failure_msg {
+                voice.lock().await.publish_outcome(
+                    drained.owner_conn_id,
+                    libofo_node::HeardDispatchedPreview {
+                        surface_id: drained.surface_id.clone(),
+                        heard_text: String::new(),
+                        dispatched_message: msg.to_owned(),
+                        confidence: None,
+                        hypothesis_gate: None,
+                        speaker_gate: None,
+                        challenge_id: None,
+                        otp_required: false,
+                        tier: None,
+                    },
+                );
                 return;
             }
             let ctx = CommandContext {
@@ -498,13 +491,105 @@ impl VoiceStopProcessor for SherpaVoiceStopProcessor {
             }
             if stop_res.hypothesis_gate == Some(HypothesisGateDecision::Pass)
                 && stop_res.speaker_gate == Some(SpeakerGateDecision::Allow)
+                && let Some(mut resolved) = pending_resolved
             {
+                let heard_text = stop_res
+                    .utterance
+                    .as_ref()
+                    .and_then(|u| u.hypotheses.first())
+                    .map(|h| h.text.clone())
+                    .unwrap_or_default();
+                let self_id = *runtime.node().identity().node_id();
+                let mentions_self = libofo_node::mentions_local_target(&heard_text);
+                let is_self_target =
+                    matches!(&resolved.target, TargetRef::Node(n) if n.node_id == self_id);
+                if is_self_target
+                    && !mentions_self
+                    && resolved.capability != ofo_catalog::CapabilityId::ControlKill
+                    && let Some(cdb) = runtime.node().controller_db()
+                    && let Ok(Some(active_id)) = cdb.active_target()
+                    && active_id != self_id
+                    && let Ok(Some(peer)) = cdb.get_peer(&active_id)
+                {
+                    resolved.target = TargetRef::Node(ofo_controller::ResolvedNode {
+                        node_id: active_id,
+                        display_name: libofo_node::peer_label_or_short(
+                            &peer.name,
+                            &peer.display_id,
+                        ),
+                        is_self: false,
+                    });
+                }
+                let target_label = match &resolved.target {
+                    TargetRef::Node(n) if n.node_id == self_id => "local".to_owned(),
+                    other => other.display_label().to_owned(),
+                };
+                let pending_commands = build_voice_command_frames(&resolved);
+                let target_count = pending_commands.len();
+                let mut frames = Vec::new();
                 for (_target_node, cmd) in pending_commands {
-                    let _ = runtime
+                    let res_frames = runtime
                         .command_handler()
                         .handle_command(ctx.clone(), cmd)
                         .await;
+                    frames.extend(res_frames);
                 }
+                let outcome_msg = if let Some(pb::Frame {
+                    body: Some(pb::frame::Body::Error(err)),
+                    ..
+                }) = frames
+                    .iter()
+                    .find(|f| matches!(f.body, Some(pb::frame::Body::Error(_))))
+                {
+                    format!("Not sent: {}", err.message)
+                } else if let Some(pb::Frame {
+                    body: Some(pb::frame::Body::Result(r)),
+                    ..
+                }) = frames
+                    .iter()
+                    .find(|f| matches!(f.body, Some(pb::frame::Body::Result(_))))
+                {
+                    if r.status == pb::Status::Ok as i32 {
+                        let done =
+                            ofo_controller::human_action_done(resolved.capability, &resolved.args);
+                        if target_count > 1 {
+                            format!("Done: {done} ({target_count} Targets).")
+                        } else {
+                            format!("Done: {done}.")
+                        }
+                    } else if let Some(msg) = r.values.iter().find_map(|a| {
+                        (a.name == "message")
+                            .then_some(&a.value)
+                            .and_then(|v| match v {
+                                Some(pb::arg::Value::StringValue(s)) if !s.trim().is_empty() => {
+                                    Some(s.clone())
+                                }
+                                _ => None,
+                            })
+                    }) {
+                        msg
+                    } else if r.status == pb::Status::Cancelled as i32 {
+                        "Cancelled.".to_owned()
+                    } else {
+                        "Request failed.".to_owned()
+                    }
+                } else {
+                    "No response from target.".to_owned()
+                };
+                voice.lock().await.publish_outcome(
+                    drained.owner_conn_id,
+                    libofo_node::HeardDispatchedPreview {
+                        surface_id: drained.surface_id.clone(),
+                        heard_text,
+                        dispatched_message: format!("Target: {target_label}\n{outcome_msg}"),
+                        confidence: None,
+                        hypothesis_gate: stop_res.hypothesis_gate,
+                        speaker_gate: stop_res.speaker_gate,
+                        challenge_id: None,
+                        otp_required: false,
+                        tier: Some(resolved.tier.as_u8()),
+                    },
+                );
             }
         });
     }

@@ -34,17 +34,6 @@ enum NodeRoleSelection {
   const NodeRoleSelection({required this.label, required this.description, required this.nodeMode});
 }
 
-class OnboardingNodeModeNotifier extends Notifier<NodeRoleSelection> {
-  @override
-  NodeRoleSelection build() => NodeRoleSelection.controller;
-
-  void select(NodeRoleSelection role) => state = role;
-}
-
-final onboardingNodeModeProvider = NotifierProvider<OnboardingNodeModeNotifier, NodeRoleSelection>(
-  OnboardingNodeModeNotifier.new,
-);
-
 class OnboardingRoute extends ConsumerStatefulWidget {
   const OnboardingRoute({super.key});
 
@@ -56,6 +45,7 @@ class _OnboardingRouteState extends ConsumerState<OnboardingRoute> {
   final _pageController = PageController();
   int _pageIndex = 0;
   bool _initializing = false;
+  NodeRoleSelection _selectedRole = NodeRoleSelection.controller;
 
   static const _totalPages = 3;
 
@@ -79,7 +69,7 @@ class _OnboardingRouteState extends ConsumerState<OnboardingRoute> {
     setState(() => _initializing = true);
 
     try {
-      final nodeMode = ref.read(onboardingNodeModeProvider).nodeMode;
+      final nodeMode = _selectedRole.nodeMode;
       final nodeNotifier = ref.read(UserConfigProviders.node.notifier);
       final nodeStatusNotifier = ref.read(nodeStatusProvider.notifier);
       final activeProfileNotifier = ref.read(activeProfileProvider.notifier);
@@ -114,7 +104,7 @@ class _OnboardingRouteState extends ConsumerState<OnboardingRoute> {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final muted = cs.onSurface.withValues(alpha: 0.65);
-    final selectedRole = ref.watch(onboardingNodeModeProvider);
+    final selectedRole = _selectedRole;
 
     return AppPageScaffold(
       title: "",
@@ -194,7 +184,7 @@ class _OnboardingRouteState extends ConsumerState<OnboardingRoute> {
                       _RoleOptionCard(
                         role: role,
                         selected: selectedRole == role,
-                        onTap: () => ref.read(onboardingNodeModeProvider.notifier).select(role),
+                        onTap: () => setState(() => _selectedRole = role),
                       ),
                       const SizedBox(height: 12),
                     ],

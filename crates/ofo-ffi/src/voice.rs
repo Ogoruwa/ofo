@@ -164,6 +164,13 @@ mod sherpa_backend {
                 mic.shutdown();
             }
         }
+
+        fn stop_any(&self) {
+            let active = self.running.lock().ok().and_then(|mut g| g.take());
+            if let Some(mic) = active {
+                mic.shutdown();
+            }
+        }
     }
 
     fn run_cpal_capture_thread(
@@ -219,11 +226,10 @@ mod sherpa_backend {
             g.reset();
         }
         if let Some(node_ref) = node.and_then(|w| w.upgrade()) {
-            // `cpal::Stream` is already dropped by `run_ring_capture_loop`, so it is safe to
-            // hand the microphone back to the KWS listener even after VAD auto-stop or error.
-            if auto_stop_drained.is_some()
-                && let Ok(mut active) = node_ref.active_voice_surface.lock()
-            {
+            // `cpal::Stream` is already dropped by `run_ring_capture_loop`, so clear the active
+            // surface and hand the microphone back to the KWS listener even after VAD auto-stop,
+            // timeout, or capture error.
+            if let Ok(mut active) = node_ref.active_voice_surface.lock() {
                 *active = None;
             }
             node_ref.resume_kws_after_capture();
@@ -283,6 +289,8 @@ mod sherpa_backend {
                     return;
                 };
 
+                let stt_failure_msg =
+                    libofo_node::voice::classify_stt_failure(&transcribe_res, vad_ms, stt_ms);
                 let utterance = match transcribe_res {
                     Ok(hypotheses) if !hypotheses.is_empty() => Some(UtteranceResult {
                         hypotheses,
@@ -295,23 +303,7 @@ mod sherpa_backend {
                             exec_ms: None,
                         },
                     }),
-                    Ok(_) => {
-                        eprintln!(
-                            "ofo-voice: stt returned no hypotheses (vad_ms={vad_ms}, stt_ms={stt_ms})"
-                        );
-                        None
-                    }
-                    Err(ref err) => {
-                        let code = if err == "STT mutex poisoned" {
-                            "stt_mutex_poisoned"
-                        } else {
-                            "stt_transcribe_failed"
-                        };
-                        eprintln!(
-                            "ofo-voice: stt failed (code={code}, vad_ms={vad_ms}, stt_ms={stt_ms})"
-                        );
-                        None
-                    }
+                    Ok(_) | Err(_) => None,
                 };
 
                 let Some(node) = node_weak.upgrade() else {
@@ -389,6 +381,23 @@ mod sherpa_backend {
                 }
 
                 if stop_res.cancelled {
+                    return;
+                }
+                if let Some(msg) = stt_failure_msg {
+                    voice.lock().await.publish_outcome(
+                        drained.owner_conn_id,
+                        libofo_node::HeardDispatchedPreview {
+                            surface_id: drained.surface_id.clone(),
+                            heard_text: String::new(),
+                            dispatched_message: msg.to_owned(),
+                            confidence: None,
+                            hypothesis_gate: None,
+                            speaker_gate: None,
+                            challenge_id: None,
+                            otp_required: false,
+                            tier: None,
+                        },
+                    );
                     return;
                 }
                 if pending_cancel {
@@ -511,31 +520,7 @@ mod sherpa_backend {
             None => None,
         };
 
-        let mut phrases: Vec<String> = Vec::new();
-        for cap in ofo_catalog::BUILTIN_CAPABILITIES {
-            for tmpl in cap.utterance_templates {
-                if !tmpl.contains('{') {
-                    phrases.push((*tmpl).to_owned());
-                }
-            }
-        }
-        phrases.push(node.node.identity().display_id().to_owned());
-        if let Some(cdb) = node.node.controller_db() {
-            if let Ok(peers) = cdb.list_peers(false) {
-                for peer in peers {
-                    if !peer.name.trim().is_empty() {
-                        phrases.push(peer.name);
-                    }
-                }
-            }
-            if let Ok(aliases) = cdb.list_aliases() {
-                for alias in aliases {
-                    if !alias.alias.trim().is_empty() {
-                        phrases.push(alias.alias);
-                    }
-                }
-            }
-        }
+        let phrases = libofo_node::voice::collect_hotword_phrases(&node.node);
         let phrase_refs: Vec<&str> = phrases.iter().map(String::as_str).collect();
         let hotwords = compile_hotwords(&phrase_refs, pack.stt.hotwords_score);
         let stt = SherpaStreamingStt::from_verified(true, &pack.stt, Some(hotwords))

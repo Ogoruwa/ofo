@@ -3,13 +3,17 @@ import "package:go_router/go_router.dart";
 
 import "package:ofo_ozi/theme/theme.dart";
 
-enum AppTone { neutral, cool, amber, crimson }
+enum AppTone { neutral, cool, green, amber, crimson }
 
 Color appToneColor(BuildContext context, AppTone tone) {
-  final scheme = Theme.of(context).colorScheme;
+  final theme = Theme.of(context);
+  final scheme = theme.colorScheme;
   return switch (tone) {
     AppTone.neutral => scheme.onSurfaceVariant,
     AppTone.cool => scheme.primary,
+    AppTone.green => theme.brightness == Brightness.dark
+        ? const Color(0xFF66BB6A)
+        : const Color(0xFF1B5E20),
     AppTone.amber => scheme.secondary,
     AppTone.crimson => scheme.error,
   };

@@ -707,11 +707,7 @@ class _AddPolicySheetState extends ConsumerState<_AddPolicySheet> {
     final scheme = theme.colorScheme;
     final controllers = ref
         .watch(peersProvider)
-        .where(
-          (p) =>
-              p.status != NodeStatus.offline &&
-              (p.mode == NodeMode.controller || p.mode == NodeMode.dual),
-        )
+        .where((p) => p.mode == NodeMode.controller || p.mode == NodeMode.dual)
         .toList(growable: false);
     final selectedCaps = widget.capabilities
         .where((c) => _selectedCaps.contains(c.id))

@@ -46,3 +46,10 @@ repos:
           files: \.(rs|toml|proto)$
           pass_filenames: false
           stages: [pre-push]
+        - id: flutter-test
+          name: flutter test
+          entry: bash -c "cd ui && flutter test"
+          language: system
+          files: ^ui/.*\.(dart|yaml)$
+          pass_filenames: false
+          stages: [pre-commit]

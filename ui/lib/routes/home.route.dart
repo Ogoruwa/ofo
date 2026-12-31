@@ -27,7 +27,6 @@ import "package:ofo_ozi/providers/peer.provider.dart";
 import "package:ofo_ozi/providers/voice.provider.dart";
 import "package:ofo_ozi/providers/bridge.provider.dart";
 import "package:ofo_ozi/providers/userconfig.provider.dart";
-import "package:ofo_ozi/providers/home_summary.provider.dart";
 
 const double _contentMaxWidth = 1120;
 const double _dockMaxWidth = 760;
@@ -184,8 +183,7 @@ class _HomeRouteState extends ConsumerState<HomeRoute> with SingleTickerProvider
   }
 
   void _chooseTypeInstead() {
-    ref.read(voiceIssueProvider.notifier).clear();
-    ref.read(voiceCaptureStateProvider.notifier).clear();
+    ref.read(voiceStateProvider.notifier).clear();
     setState(() => _showCommandBar = true);
   }
 
@@ -221,10 +219,20 @@ class _HomeRouteState extends ConsumerState<HomeRoute> with SingleTickerProvider
     } catch (error, stack) {
       AppLogger.error("home.submit_command", error, stack);
       if (!mounted) return;
-      AppFeedback.showError(
-        context,
-        "Command could not be sent. Check the connection and try again.",
-      );
+      const fallbackMsg = "Command could not be sent. Check the connection and try again.";
+      final detail = error.toString().trim();
+      ref
+          .read(voicePreviewProvider.notifier)
+          .show(
+            VoicePreviewDto(
+              surfaceId: homeSurfaceId,
+              heardText: text,
+              dispatchedMessage: "Not sent: ${detail.isNotEmpty ? detail : fallbackMsg}",
+              challengeId: null,
+              otpRequired: false,
+            ),
+          );
+      AppFeedback.showError(context, fallbackMsg);
     }
   }
 
@@ -376,7 +384,7 @@ class _HomeRouteState extends ConsumerState<HomeRoute> with SingleTickerProvider
           cleared: false,
         ),
       );
-      ref.read(voiceCaptureStateProvider.notifier).clear();
+      ref.read(voiceStateProvider.notifier).clear();
       ref.read(voicePreviewProvider.notifier).dismiss();
       if (!mounted) return;
       ref.read(nodeStatusProvider.notifier).set(status);
@@ -391,16 +399,17 @@ class _HomeRouteState extends ConsumerState<HomeRoute> with SingleTickerProvider
   Future<void> _togglePauseListening() async {
     HapticFeedback.selectionClick();
     try {
-      final nextPaused = !ref.read(voiceListeningPausedProvider);
-      if (nextPaused && ref.read(voiceCaptureStateProvider).isListening) {
+      final voice = ref.read(voiceStateProvider);
+      final nextPaused = !voice.paused;
+      if (nextPaused && voice.capture.isListening) {
         // Stop the active microphone capture immediately when the user taps Pause so the button
         // visibly halts listening instead of leaving the mic recording.
-        await ref.read(voiceCaptureStateProvider.notifier).cancel();
+        await ref.read(voiceStateProvider.notifier).cancel();
       }
-      await ref.read(voiceListeningPausedProvider.notifier).setPaused(nextPaused);
+      await ref.read(voiceStateProvider.notifier).setPaused(nextPaused);
       if (!nextPaused && mounted) {
         // Resuming from paused returns directly to active listening.
-        await ref.read(voiceCaptureStateProvider.notifier).toggleTapCapture();
+        await ref.read(voiceStateProvider.notifier).toggleTapCapture();
       }
       if (!mounted) return;
       AppFeedback.showInfo(
@@ -423,35 +432,35 @@ class _HomeRouteState extends ConsumerState<HomeRoute> with SingleTickerProvider
       }
       return;
     }
-    if (ref.read(voiceListeningPausedProvider)) {
-      await ref.read(voiceListeningPausedProvider.notifier).setPaused(false);
+    if (ref.read(voiceStateProvider).paused) {
+      await ref.read(voiceStateProvider.notifier).setPaused(false);
     }
-    await ref.read(voiceCaptureStateProvider.notifier).toggleTapCapture();
+    await ref.read(voiceStateProvider.notifier).toggleTapCapture();
   }
 
   Future<void> _handleLongPressStart(NodeStatusDto nodeStatus) async {
     if (_derivedNodeIssue(nodeStatus) != null) return;
     _holdingSpeak = true;
-    if (ref.read(voiceListeningPausedProvider)) {
-      await ref.read(voiceListeningPausedProvider.notifier).setPaused(false);
+    if (ref.read(voiceStateProvider).paused) {
+      await ref.read(voiceStateProvider.notifier).setPaused(false);
       // User released while unpausing warm standby — do not start recording after release.
       if (!mounted || !_holdingSpeak) return;
     }
     HapticFeedback.lightImpact();
-    await ref.read(voiceCaptureStateProvider.notifier).startHoldCapture();
+    await ref.read(voiceStateProvider.notifier).startHoldCapture();
   }
 
   void _handleLongPressEnd() {
     if (!_holdingSpeak) return;
     _holdingSpeak = false;
     HapticFeedback.lightImpact();
-    ref.read(voiceCaptureStateProvider.notifier).endHoldCapture();
+    ref.read(voiceStateProvider.notifier).endHoldCapture();
   }
 
   Future<void> _cancelVoice() async {
     HapticFeedback.lightImpact();
     SoundCues.playListenCancel();
-    await ref.read(voiceCaptureStateProvider.notifier).cancel();
+    await ref.read(voiceStateProvider.notifier).cancel();
   }
 
   Future<void> _retryDaemon() async {
@@ -462,8 +471,7 @@ class _HomeRouteState extends ConsumerState<HomeRoute> with SingleTickerProvider
 
       if (!mounted) return;
       if (ref.read(nodeStatusProvider).running) {
-        ref.read(voiceIssueProvider.notifier).clear();
-        ref.read(voiceCaptureStateProvider.notifier).clear();
+        ref.read(voiceStateProvider.notifier).clear();
         AppFeedback.showSuccess(context, "Connected to Ọfọ.");
       } else {
         AppFeedback.showError(context, "Ọfọ still isn't running on this device.");
@@ -599,13 +607,14 @@ class _HomeRouteState extends ConsumerState<HomeRoute> with SingleTickerProvider
     final summary = ref.watch(homeSummaryProvider);
     final nodeStatus = ref.watch(nodeStatusProvider);
     final controllerOnly = isControllerOnlyNode(nodeStatus);
-    final captureState = ref.watch(voiceCaptureStateProvider);
-    final listeningPaused = ref.watch(voiceListeningPausedProvider);
+    final voiceState = ref.watch(voiceStateProvider);
+    final captureState = voiceState.capture;
+    final listeningPaused = voiceState.paused;
     final wakeWordEnabled = ref.watch(
       UserConfigProviders.node.select((a) => a.value?.wakeWordEnabled ?? false),
     );
     final preview = ref.watch(voicePreviewProvider);
-    ref.listen<VoiceCaptureState>(voiceCaptureStateProvider, (previous, next) {
+    ref.listen<VoiceCaptureState>(voiceStateProvider.select((s) => s.capture), (previous, next) {
       // Play the listen-start cue only once `voiceStart` has succeeded and capture is
       // actively `listening` (not during the pre-flight `micActive` permission/open phase).
       final isListening = next == VoiceCaptureState.listening;
@@ -643,7 +652,7 @@ class _HomeRouteState extends ConsumerState<HomeRoute> with SingleTickerProvider
         tier: next.tier ?? 2,
       );
     });
-    final rawIssue = ref.watch(voiceIssueProvider);
+    final rawIssue = voiceState.issue;
     final disableAnimations = MediaQuery.disableAnimationsOf(context);
 
     final startupIsLoading = ref.watch(nodeStartupProvider.select((s) => s.isLoading));

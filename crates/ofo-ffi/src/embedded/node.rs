@@ -15,7 +15,7 @@ use libofo_node::{
     PairingCoordinator, PairingHandler, TargetTcpListener, Visibility, VoiceController,
     WarmDiscoveryCache, node_id_phrase, short_node_id,
 };
-use ofo_controller::{IntentPipeline, PeerDirectory, PeerInfo, SessionManager};
+use ofo_controller::{IntentPipeline, PeerDirectory, SessionManager};
 use ofo_target::TargetEngine;
 use tokio::sync::watch;
 
@@ -471,6 +471,7 @@ impl EmbeddedNode {
 
         // Voice watchdog: proactively expires 30 s captures using the sleep-counting clock.
         let vc_watchdog = Arc::clone(&voice);
+        let node_watchdog = Arc::downgrade(&embedded);
         let mut watchdog_shutdown = embedded.shutdown_tx.subscribe();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -481,7 +482,21 @@ impl EmbeddedNode {
                         if changed.is_err() || *watchdog_shutdown.borrow() { break; }
                     }
                     _ = tick.tick() => {
-                        let _ = vc_watchdog.lock().await.check_timeout();
+                        let timed_out = vc_watchdog.lock().await.check_timeout();
+                        if timed_out && let Some(node_ref) = node_watchdog.upgrade() {
+                            if let Ok(mut active) = node_ref.active_voice_surface.lock() {
+                                *active = None;
+                            }
+                            let capture = node_ref
+                                .voice_hooks
+                                .lock()
+                                .ok()
+                                .and_then(|h| h.capture.clone());
+                            if let Some(cap) = capture {
+                                let _ = tokio::task::spawn_blocking(move || cap.stop_any()).await;
+                            }
+                            node_ref.resume_kws_after_capture();
+                        }
                     }
                 }
             }
@@ -638,28 +653,7 @@ impl EmbeddedNode {
     }
 
     pub fn build_directory(&self) -> PeerDirectory {
-        let self_id = *self.node.identity().node_id();
-        let mut dir = PeerDirectory::new(
-            self_id,
-            self.node.identity().display_id(),
-            !self.mode.has_target(),
-        );
-        if let Some(cdb) = self.node.controller_db()
-            && let Ok(peers) = cdb.list_peers(false)
-        {
-            for p in peers {
-                let phrase = node_id_phrase(&p.node_id);
-                let display_name = if p.name.trim().is_empty() {
-                    phrase.clone()
-                } else {
-                    p.name.clone()
-                };
-                let info = PeerInfo::new(p.node_id, display_name)
-                    .with_aliases(vec![phrase, short_node_id(&p.display_id)]);
-                dir.upsert_peer(info);
-            }
-        }
-        dir
+        libofo_node::voice::build_peer_directory(&self.node)
     }
 
     pub(crate) fn self_id(&self) -> [u8; 32] {
@@ -791,38 +785,7 @@ impl EmbeddedNode {
     // --- Peer/controller identifier resolution --------------------------------------------
 
     pub(crate) fn resolve_peer_display_ids(&self, ident: &str) -> Vec<(String, [u8; 32])> {
-        let lower = ident.to_ascii_lowercase();
-        let hex_id: Option<[u8; 32]> = hex::decode(ident).ok().and_then(|b| b.try_into().ok());
-        let mut out: Vec<(String, [u8; 32])> = Vec::new();
-        if let Some(cdb) = self.node.controller_db()
-            && let Ok(peers) = cdb.list_peers(true)
-        {
-            for p in peers {
-                if p.display_id == ident
-                    || p.name == ident
-                    || hex_id == Some(p.node_id)
-                    || p.display_id.to_ascii_lowercase() == lower
-                    || p.name.to_ascii_lowercase() == lower
-                {
-                    out.push((p.display_id, p.node_id));
-                }
-            }
-        }
-        if let Some(tdb) = self.node.target_db()
-            && let Ok(ctrls) = tdb.list_paired_controllers(true)
-        {
-            for c in ctrls {
-                let matched = c.display_id == ident
-                    || c.name == ident
-                    || hex_id == Some(c.controller_node_id)
-                    || c.display_id.to_ascii_lowercase() == lower
-                    || c.name.to_ascii_lowercase() == lower;
-                if matched && !out.iter().any(|(_, id)| *id == c.controller_node_id) {
-                    out.push((c.display_id, c.controller_node_id));
-                }
-            }
-        }
-        out
+        libofo_node::resolve_peer_identities(&self.node, ident, true)
     }
 
     pub(crate) fn resolve_target_controller_id(&self, ident: &str) -> Result<([u8; 32], String)> {

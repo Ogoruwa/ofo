@@ -209,15 +209,29 @@ class NodeStatusCard extends StatelessWidget {
         behavior: HitTestBehavior.opaque,
         onLongPress: hasId ? onCopyId : null,
         child: AppSurfaceCard(
-          padding: const EdgeInsets.all(AppThemeSpacing.md),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              NodeIdentityWidget(
-                savedName: nodeStatus.nodeIdPhrase.trim().isNotEmpty ? null : nodeStatus.displayId,
-                shortId: id,
-                codeName: nodeStatus.nodeIdPhrase,
-                shortIdKey: const Key("node_short_id"),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      displayName,
+                      style: theme.textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  if (hasId) ...[
+                    const SizedBox(width: AppThemeSpacing.sm),
+                    AppMonoText(
+                      id,
+                      key: const Key("node_short_id"),
+                      style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+                    ),
+                  ],
+                ],
               ),
               const SizedBox(height: AppThemeSpacing.xs),
               Row(
@@ -238,51 +252,65 @@ class NodeStatusCard extends StatelessWidget {
                   ),
                 ],
               ),
-              const SizedBox(height: AppThemeSpacing.xxs),
-              if (hasRole) ...[
-                const SizedBox(height: AppThemeSpacing.xxs),
-                Text(
-                  role,
-                  style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
-                ),
-              ],
-              if (nodeStatus.controllerRole && !disconnected) ...[
+              if (hasRole || (nodeStatus.controllerRole && !disconnected)) ...[
                 const SizedBox(height: AppThemeSpacing.xs),
-                Semantics(
-                  button: onWakeWordTap != null,
-                  label: wakeWordEnabled
-                      ? "Wake word on. Open Node Settings."
-                      : "Wake word off. Open Node Settings.",
-                  child: InkWell(
-                    key: const Key("wake_word_badge"),
-                    borderRadius: BorderRadius.circular(8),
-                    onTap: onWakeWordTap,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 2),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            wakeWordEnabled
-                                ? Icons.hearing_outlined
-                                : Icons.hearing_disabled_outlined,
-                            size: 16,
-                            color: wakeWordEnabled ? scheme.secondary : scheme.onSurfaceVariant,
-                          ),
-                          const SizedBox(width: AppThemeSpacing.xs),
-                          Flexible(
-                            child: Text(
-                              wakeWordEnabled ? "Wake word on" : "Wake word off",
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                color: wakeWordEnabled ? scheme.secondary : scheme.onSurfaceVariant,
-                                fontWeight: wakeWordEnabled ? FontWeight.w600 : FontWeight.w500,
-                              ),
+                Wrap(
+                  spacing: AppThemeSpacing.sm,
+                  runSpacing: AppThemeSpacing.xxs,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    if (nodeStatus.controllerRole && !disconnected)
+                      Semantics(
+                        button: onWakeWordTap != null,
+                        label: wakeWordEnabled
+                            ? "Wake word on. Open Node Settings."
+                            : "Wake word off. Open Node Settings.",
+                        child: InkWell(
+                          key: const Key("wake_word_badge"),
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: onWakeWordTap,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 2, horizontal: 2),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  wakeWordEnabled
+                                      ? Icons.hearing_outlined
+                                      : Icons.hearing_disabled_outlined,
+                                  size: 16,
+                                  color: wakeWordEnabled
+                                      ? scheme.secondary
+                                      : scheme.onSurfaceVariant,
+                                ),
+                                const SizedBox(width: AppThemeSpacing.xs),
+                                Flexible(
+                                  child: Text(
+                                    wakeWordEnabled ? "Wake word on" : "Wake word off",
+                                    style: theme.textTheme.bodySmall?.copyWith(
+                                      color: wakeWordEnabled
+                                          ? scheme.secondary
+                                          : scheme.onSurfaceVariant,
+                                      fontWeight: wakeWordEnabled
+                                          ? FontWeight.w600
+                                          : FontWeight.w500,
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
-                        ],
+                        ),
                       ),
-                    ),
-                  ),
+                    if (hasRole)
+                      Text(
+                        role,
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          color: scheme.onSurface,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                  ],
                 ),
               ],
             ],

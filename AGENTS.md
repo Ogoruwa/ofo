@@ -16,13 +16,14 @@ Keep each topic in its single canonical doc — do not duplicate details across 
 - **Capabilities matrix:** [docs/capabilities.md](docs/capabilities.md) — per-platform capability support only.
 - **Verification checklist:** [CONTRIBUTING.md](CONTRIBUTING.md) — pre-commit/PR checks and repo hygiene only.
 - **Flutter client (`ofo_ozi`) overview:** [ui/README.md](ui/README.md) — UI structure and voice/security overview only (not build commands or bridge internals).
-- **Flutter client builds, mobile FFI & codegen:** [ui/building.md](ui/building.md) — all UI, Android/iOS/Desktop/Web build steps, FRB/proto/`build_runner` codegen, and asset generation only.
+- **Flutter client builds, mobile FFI & codegen:** [ui/docs/building.md](ui/docs/building.md) — all UI, Android/iOS/Desktop/Web build steps, FRB/proto/`build_runner` codegen, and asset generation only.
 - **Flutter bridge implementations:** [ui/docs/bridges.md](ui/docs/bridges.md) — Dart bridge contracts and desktop/mobile/stub mapping only (not daemon IPC wire rules).
 
 ## Hard Rules
 
 - **Spelling:** Write **Ọfọ** (not `Ofo`) in prose, UI copy, and docs. Reserve ASCII `ofo` for code identifiers, crate/binary/file names, CLI commands, and wire/crypto context strings.
-- **Cross-platform:** **Ọfọ** targets Linux, macOS, Windows, Android, and iOS. During planning and implementation, always account for all affected platforms (not just the current host OS), including paired `xtask` paths such as `ffi android` and `ffi ios`. Ensure file access and directory scanning logic is cross-platform and scoped to app-owned directories (never shared OS temp/root folders like `/tmp`). Mark anything not verified on a target OS as untested.
+- **Node names in UI:** Always display a node's **name** in UI strings and messages (never its code name or ID unless the field/label explicitly specifies code name or ID).
+- **Cross-platform:** **Ọfọ** targets Linux, macOS, Windows, Android, and iOS. During planning and implementation, always account for all affected platforms (not just the current host OS), including paired `xtask` paths such as `ffi android` and `ffi ios`. Avoid repeated boilerplate by extracting and reusing shared logic across platforms (for example in `libofo_node` instead of duplicating helpers between `ofod` and `ofo-ffi`). Ensure file access and directory scanning logic is cross-platform and scoped to app-owned directories (never shared OS temp/root folders like `/tmp`). Mark anything not verified on a target OS as untested.
 - **Flutter navigation:** Always use named routes (`context.goNamed(AppRoutes.<route>.name)` / `context.pushNamed(...)`) instead of raw path strings (`context.go("/")`, `context.go(route.path)`).
 - **Verify issues & document quirks:** Always confirm that reported or suspected issues are valid against actual callers and runtime behavior before acting on them. When an edge case, quirk, or non-issue genuinely looks like a bug, leave a brief comment explaining why it is intentional or safe so it is not flagged again. Log platform-specific quirks in [docs/platforms.md](docs/platforms.md) after verifying they are actually platform-specific.
 - **Environment:** Never unset `RUSTC_WRAPPER` unless explicitly asked. Prefer `cargo --offline` with vendored dependencies.

@@ -9,12 +9,14 @@ import "dart:async";
 import "dart:convert";
 
 import "frb_generated.dart";
-import "frb_generated.io.dart" if (dart.library.js_interop) "frb_generated.web.dart";
+import "frb_generated.io.dart"
+    if (dart.library.js_interop) "frb_generated.web.dart";
 
 import "package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart";
 
 /// Main entrypoint of the Rust API
-class OfoRustLib extends BaseEntrypoint<OfoRustLibApi, OfoRustLibApiImpl, OfoRustLibWire> {
+class OfoRustLib
+    extends BaseEntrypoint<OfoRustLibApi, OfoRustLibApiImpl, OfoRustLibWire> {
   @internal
   static final instance = OfoRustLib._();
 
@@ -48,11 +50,12 @@ class OfoRustLib extends BaseEntrypoint<OfoRustLibApi, OfoRustLibApiImpl, OfoRus
   static void dispose() => instance.disposeImpl();
 
   @override
-  ApiImplConstructor<OfoRustLibApiImpl, OfoRustLibWire> get apiImplConstructor =>
-      OfoRustLibApiImpl.new;
+  ApiImplConstructor<OfoRustLibApiImpl, OfoRustLibWire>
+  get apiImplConstructor => OfoRustLibApiImpl.new;
 
   @override
-  WireConstructor<OfoRustLibWire> get wireConstructor => OfoRustLibWire.fromExternalLibrary;
+  WireConstructor<OfoRustLibWire> get wireConstructor =>
+      OfoRustLibWire.fromExternalLibrary;
 
   @override
   Future<void> executeRustInitializers() async {}
@@ -67,12 +70,13 @@ class OfoRustLib extends BaseEntrypoint<OfoRustLibApi, OfoRustLibApiImpl, OfoRus
   @override
   int get rustContentHash => 1180488561;
 
-  static const kDefaultExternalLibraryLoaderConfig = ExternalLibraryLoaderConfig(
-    stem: "ofo_ffi",
-    ioDirectory: "../crates/ofo-ffi/target/release/",
-    webPrefix: "pkg/",
-    wasmBindgenName: "wasm_bindgen",
-  );
+  static const kDefaultExternalLibraryLoaderConfig =
+      ExternalLibraryLoaderConfig(
+        stem: "ofo_ffi",
+        ioDirectory: "../crates/ofo-ffi/target/release/",
+        webPrefix: "pkg/",
+        wasmBindgenName: "wasm_bindgen",
+      );
 }
 
 abstract class OfoRustLibApi extends BaseApi {
@@ -82,7 +86,9 @@ abstract class OfoRustLibApi extends BaseApi {
 
   Future<List<ProfileDto>> crateApiDeleteProfile({required String id});
 
-  Future<OtpEnrollmentDto> crateApiEnrollOtp({required String controllerNodeId});
+  Future<OtpEnrollmentDto> crateApiEnrollOtp({
+    required String controllerNodeId,
+  });
 
   Future<AuditExportDto> crateApiExportAuditLog();
 
@@ -98,7 +104,10 @@ abstract class OfoRustLibApi extends BaseApi {
     required bool pairingOpen,
   });
 
-  Future<AuditPageDto> crateApiListAudit({required BigInt cursor, required int limit});
+  Future<AuditPageDto> crateApiListAudit({
+    required BigInt cursor,
+    required int limit,
+  });
 
   Future<List<CapabilityDto>> crateApiListCapabilities();
 
@@ -133,7 +142,10 @@ abstract class OfoRustLibApi extends BaseApi {
 
   Future<List<GrantEntryDto>> crateApiQueryPeerGrants({required String nodeId});
 
-  Future<List<PeerDto>> crateApiRenamePeer({required String nodeId, required String name});
+  Future<List<PeerDto>> crateApiRenamePeer({
+    required String nodeId,
+    required String name,
+  });
 
   Future<CommandOutcomeDto> crateApiReplyConfirmation({
     required String challengeId,
@@ -164,11 +176,17 @@ abstract class OfoRustLibApi extends BaseApi {
 
   Future<NodeStatusDto> crateApiSetLocalKill({required bool killed});
 
-  Future<List<SettingDto>> crateApiSetSetting({required String name, required int value});
+  Future<List<SettingDto>> crateApiSetSetting({
+    required String name,
+    required int value,
+  });
 
   Future<NodeStatusDto> crateApiSetVisibility({required String visibility});
 
-  Future<NodeStatusDto> crateApiStartNode({required String dataDir, required String mode});
+  Future<NodeStatusDto> crateApiStartNode({
+    required String dataDir,
+    required String mode,
+  });
 
   Future<void> crateApiStopNode();
 
@@ -196,20 +214,26 @@ abstract class OfoRustLibApi extends BaseApi {
 
   Future<bool> crateApiVoiceSetPaused({required bool paused});
 
-  Future<bool> crateApiVoiceSetWakeWord({required bool enabled, required String wakePhrase});
+  Future<bool> crateApiVoiceSetWakeWord({
+    required bool enabled,
+    required String wakePhrase,
+  });
 
   Future<VoiceSessionDto> crateApiVoiceStart({required String surfaceId});
 
   Future<VoiceSessionDto> crateApiVoiceStop();
 
-  Stream<VoicePreviewDto> crateApiVoiceSubscribePreview({required String surfaceId});
+  Stream<VoicePreviewDto> crateApiVoiceSubscribePreview({
+    required String surfaceId,
+  });
 
   Stream<VoicePublicEventDto> crateApiVoiceSubscribePublic();
 
   Future<void> crateApiVoiceUnsubscribePreview({required String surfaceId});
 }
 
-class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibApi {
+class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform
+    implements OfoRustLibApi {
   OfoRustLibApiImpl({
     required super.handler,
     required super.wire,
@@ -224,7 +248,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(requestId, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 1, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 1,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_command_outcome_dto,
@@ -247,7 +276,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(modelsRoot, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 2, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 2,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_String,
@@ -261,7 +295,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   TaskConstMeta get kCrateApiConfigureVoiceModelsConstMeta =>
-      const TaskConstMeta(debugName: "configure_voice_models", argNames: ["modelsRoot"]);
+      const TaskConstMeta(
+        debugName: "configure_voice_models",
+        argNames: ["modelsRoot"],
+      );
 
   @override
   Future<List<ProfileDto>> crateApiDeleteProfile({required String id}) {
@@ -270,7 +307,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(id, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 3, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 3,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_profile_dto,
@@ -287,13 +329,20 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
       const TaskConstMeta(debugName: "delete_profile", argNames: ["id"]);
 
   @override
-  Future<OtpEnrollmentDto> crateApiEnrollOtp({required String controllerNodeId}) {
+  Future<OtpEnrollmentDto> crateApiEnrollOtp({
+    required String controllerNodeId,
+  }) {
     return handler.executeNormal(
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(controllerNodeId, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 4, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 4,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_otp_enrollment_dto,
@@ -306,8 +355,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
     );
   }
 
-  TaskConstMeta get kCrateApiEnrollOtpConstMeta =>
-      const TaskConstMeta(debugName: "enroll_otp", argNames: ["controllerNodeId"]);
+  TaskConstMeta get kCrateApiEnrollOtpConstMeta => const TaskConstMeta(
+    debugName: "enroll_otp",
+    argNames: ["controllerNodeId"],
+  );
 
   @override
   Future<AuditExportDto> crateApiExportAuditLog() {
@@ -315,7 +366,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 5, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 5,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_audit_export_dto,
@@ -337,7 +393,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 6, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 6,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_node_status_dto,
@@ -359,7 +420,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 7, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 7,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_setting_dto,
@@ -381,7 +447,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 8, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 8,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_String,
@@ -410,7 +481,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
           sse_encode_String(addr, serializer);
           sse_encode_String(ephemeralLabel, serializer);
           sse_encode_bool(pairingOpen, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 9, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 9,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -423,20 +499,29 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
     );
   }
 
-  TaskConstMeta get kCrateApiInjectDiscoveredEndpointConstMeta => const TaskConstMeta(
-    debugName: "inject_discovered_endpoint",
-    argNames: ["addr", "ephemeralLabel", "pairingOpen"],
-  );
+  TaskConstMeta get kCrateApiInjectDiscoveredEndpointConstMeta =>
+      const TaskConstMeta(
+        debugName: "inject_discovered_endpoint",
+        argNames: ["addr", "ephemeralLabel", "pairingOpen"],
+      );
 
   @override
-  Future<AuditPageDto> crateApiListAudit({required BigInt cursor, required int limit}) {
+  Future<AuditPageDto> crateApiListAudit({
+    required BigInt cursor,
+    required int limit,
+  }) {
     return handler.executeNormal(
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_u_64(cursor, serializer);
           sse_encode_u_32(limit, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 10, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 10,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_audit_page_dto,
@@ -449,8 +534,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
     );
   }
 
-  TaskConstMeta get kCrateApiListAuditConstMeta =>
-      const TaskConstMeta(debugName: "list_audit", argNames: ["cursor", "limit"]);
+  TaskConstMeta get kCrateApiListAuditConstMeta => const TaskConstMeta(
+    debugName: "list_audit",
+    argNames: ["cursor", "limit"],
+  );
 
   @override
   Future<List<CapabilityDto>> crateApiListCapabilities() {
@@ -458,7 +545,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 11, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 11,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_capability_dto,
@@ -480,7 +572,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 12, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 12,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_String,
@@ -502,7 +599,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 13, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 13,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_grant_entry_dto,
@@ -524,7 +626,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 14, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 14,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_peer_dto,
@@ -546,7 +653,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 15, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 15,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_profile_dto,
@@ -568,7 +680,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 16, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 16,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_String,
@@ -590,7 +707,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 17, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 17,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -612,7 +734,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 18, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 18,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_local_auth_status_dto,
@@ -634,7 +761,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 19, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 19,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_pairing_status_dto,
@@ -657,7 +789,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_bool(accepted, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 20, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 20,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_pairing_status_dto,
@@ -688,7 +825,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
           sse_encode_String(peerName, serializer);
           sse_encode_String(addr, serializer);
           sse_encode_String(qrPayload, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 21, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 21,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_pairing_start_dto,
@@ -712,7 +854,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 22, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 22,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_pairing_status_dto,
@@ -734,7 +881,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 23, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 23,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_peer_probe_result_dto,
@@ -751,13 +903,20 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
       const TaskConstMeta(debugName: "probe_peers", argNames: []);
 
   @override
-  Future<List<GrantEntryDto>> crateApiQueryPeerGrants({required String nodeId}) {
+  Future<List<GrantEntryDto>> crateApiQueryPeerGrants({
+    required String nodeId,
+  }) {
     return handler.executeNormal(
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(nodeId, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 24, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 24,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_grant_entry_dto,
@@ -774,14 +933,22 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
       const TaskConstMeta(debugName: "query_peer_grants", argNames: ["nodeId"]);
 
   @override
-  Future<List<PeerDto>> crateApiRenamePeer({required String nodeId, required String name}) {
+  Future<List<PeerDto>> crateApiRenamePeer({
+    required String nodeId,
+    required String name,
+  }) {
     return handler.executeNormal(
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(nodeId, serializer);
           sse_encode_String(name, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 25, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 25,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_peer_dto,
@@ -794,8 +961,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
     );
   }
 
-  TaskConstMeta get kCrateApiRenamePeerConstMeta =>
-      const TaskConstMeta(debugName: "rename_peer", argNames: ["nodeId", "name"]);
+  TaskConstMeta get kCrateApiRenamePeerConstMeta => const TaskConstMeta(
+    debugName: "rename_peer",
+    argNames: ["nodeId", "name"],
+  );
 
   @override
   Future<CommandOutcomeDto> crateApiReplyConfirmation({
@@ -808,7 +977,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(challengeId, serializer);
           sse_encode_bool(approved, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 26, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 26,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_command_outcome_dto,
@@ -821,8 +995,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
     );
   }
 
-  TaskConstMeta get kCrateApiReplyConfirmationConstMeta =>
-      const TaskConstMeta(debugName: "reply_confirmation", argNames: ["challengeId", "approved"]);
+  TaskConstMeta get kCrateApiReplyConfirmationConstMeta => const TaskConstMeta(
+    debugName: "reply_confirmation",
+    argNames: ["challengeId", "approved"],
+  );
 
   @override
   Future<CommandOutcomeDto> crateApiReplyConfirmationVoice({
@@ -839,7 +1015,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
           sse_encode_bool(approved, serializer);
           sse_encode_bool(wakeWordTriggered, serializer);
           sse_encode_bool(pushToTalk, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 27, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 27,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_command_outcome_dto,
@@ -852,10 +1033,16 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
     );
   }
 
-  TaskConstMeta get kCrateApiReplyConfirmationVoiceConstMeta => const TaskConstMeta(
-    debugName: "reply_confirmation_voice",
-    argNames: ["challengeId", "approved", "wakeWordTriggered", "pushToTalk"],
-  );
+  TaskConstMeta get kCrateApiReplyConfirmationVoiceConstMeta =>
+      const TaskConstMeta(
+        debugName: "reply_confirmation_voice",
+        argNames: [
+          "challengeId",
+          "approved",
+          "wakeWordTriggered",
+          "pushToTalk",
+        ],
+      );
 
   @override
   Future<List<PeerDto>> crateApiRevokePeer({required String nodeId}) {
@@ -864,7 +1051,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(nodeId, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 28, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 28,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_peer_dto,
@@ -886,7 +1078,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 29, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 29,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_String,
@@ -900,7 +1097,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   TaskConstMeta get kCrateApiRotateAuditAfterFailureConstMeta =>
-      const TaskConstMeta(debugName: "rotate_audit_after_failure", argNames: []);
+      const TaskConstMeta(
+        debugName: "rotate_audit_after_failure",
+        argNames: [],
+      );
 
   @override
   Future<ProfileDto> crateApiSelectProfile({required String id}) {
@@ -909,7 +1109,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(id, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 30, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 30,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_profile_dto,
@@ -932,7 +1137,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(nodeId, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 31, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 31,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_node_status_dto,
@@ -963,7 +1173,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
           sse_encode_String(capability, serializer);
           sse_encode_String(grant, serializer);
           sse_encode_opt_String(label, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 32, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 32,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_grant_entry_dto,
@@ -988,7 +1203,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_bool(killed, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 33, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 33,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_node_status_dto,
@@ -1005,14 +1225,22 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
       const TaskConstMeta(debugName: "set_local_kill", argNames: ["killed"]);
 
   @override
-  Future<List<SettingDto>> crateApiSetSetting({required String name, required int value}) {
+  Future<List<SettingDto>> crateApiSetSetting({
+    required String name,
+    required int value,
+  }) {
     return handler.executeNormal(
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(name, serializer);
           sse_encode_u_32(value, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 34, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 34,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_setting_dto,
@@ -1025,8 +1253,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
     );
   }
 
-  TaskConstMeta get kCrateApiSetSettingConstMeta =>
-      const TaskConstMeta(debugName: "set_setting", argNames: ["name", "value"]);
+  TaskConstMeta get kCrateApiSetSettingConstMeta => const TaskConstMeta(
+    debugName: "set_setting",
+    argNames: ["name", "value"],
+  );
 
   @override
   Future<NodeStatusDto> crateApiSetVisibility({required String visibility}) {
@@ -1035,7 +1265,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(visibility, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 35, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 35,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_node_status_dto,
@@ -1048,18 +1283,28 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
     );
   }
 
-  TaskConstMeta get kCrateApiSetVisibilityConstMeta =>
-      const TaskConstMeta(debugName: "set_visibility", argNames: ["visibility"]);
+  TaskConstMeta get kCrateApiSetVisibilityConstMeta => const TaskConstMeta(
+    debugName: "set_visibility",
+    argNames: ["visibility"],
+  );
 
   @override
-  Future<NodeStatusDto> crateApiStartNode({required String dataDir, required String mode}) {
+  Future<NodeStatusDto> crateApiStartNode({
+    required String dataDir,
+    required String mode,
+  }) {
     return handler.executeNormal(
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(dataDir, serializer);
           sse_encode_String(mode, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 36, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 36,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_node_status_dto,
@@ -1072,8 +1317,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
     );
   }
 
-  TaskConstMeta get kCrateApiStartNodeConstMeta =>
-      const TaskConstMeta(debugName: "start_node", argNames: ["dataDir", "mode"]);
+  TaskConstMeta get kCrateApiStartNodeConstMeta => const TaskConstMeta(
+    debugName: "start_node",
+    argNames: ["dataDir", "mode"],
+  );
 
   @override
   Future<void> crateApiStopNode() {
@@ -1081,7 +1328,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 37, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 37,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -1108,7 +1360,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(surfaceId, serializer);
           sse_encode_String(text, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 38, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 38,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_command_outcome_dto,
@@ -1121,8 +1378,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
     );
   }
 
-  TaskConstMeta get kCrateApiSubmitCommandTextConstMeta =>
-      const TaskConstMeta(debugName: "submit_command_text", argNames: ["surfaceId", "text"]);
+  TaskConstMeta get kCrateApiSubmitCommandTextConstMeta => const TaskConstMeta(
+    debugName: "submit_command_text",
+    argNames: ["surfaceId", "text"],
+  );
 
   @override
   Future<CommandOutcomeDto> crateApiSubmitOtp({
@@ -1135,7 +1394,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(challengeId, serializer);
           sse_encode_list_prim_u_8_loose(codeBytes, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 39, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 39,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_command_outcome_dto,
@@ -1148,17 +1412,26 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
     );
   }
 
-  TaskConstMeta get kCrateApiSubmitOtpConstMeta =>
-      const TaskConstMeta(debugName: "submit_otp", argNames: ["challengeId", "codeBytes"]);
+  TaskConstMeta get kCrateApiSubmitOtpConstMeta => const TaskConstMeta(
+    debugName: "submit_otp",
+    argNames: ["challengeId", "codeBytes"],
+  );
 
   @override
-  Future<CommandOutcomeDto> crateApiTriggerKill({required String targetNodeId}) {
+  Future<CommandOutcomeDto> crateApiTriggerKill({
+    required String targetNodeId,
+  }) {
     return handler.executeNormal(
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(targetNodeId, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 40, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 40,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_command_outcome_dto,
@@ -1171,8 +1444,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
     );
   }
 
-  TaskConstMeta get kCrateApiTriggerKillConstMeta =>
-      const TaskConstMeta(debugName: "trigger_kill", argNames: ["targetNodeId"]);
+  TaskConstMeta get kCrateApiTriggerKillConstMeta => const TaskConstMeta(
+    debugName: "trigger_kill",
+    argNames: ["targetNodeId"],
+  );
 
   @override
   Future<ProfileDto> crateApiUpsertProfile({
@@ -1187,7 +1462,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
           sse_encode_String(id, serializer);
           sse_encode_String(name, serializer);
           sse_encode_String(role, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 41, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 41,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_profile_dto,
@@ -1200,8 +1480,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
     );
   }
 
-  TaskConstMeta get kCrateApiUpsertProfileConstMeta =>
-      const TaskConstMeta(debugName: "upsert_profile", argNames: ["id", "name", "role"]);
+  TaskConstMeta get kCrateApiUpsertProfileConstMeta => const TaskConstMeta(
+    debugName: "upsert_profile",
+    argNames: ["id", "name", "role"],
+  );
 
   @override
   Future<AuditIntegrityDto> crateApiVerifyAuditChain() {
@@ -1209,7 +1491,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 42, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 42,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_audit_integrity_dto,
@@ -1231,7 +1518,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 43, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 43,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_voice_session_dto,
@@ -1254,7 +1546,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_bool(paused, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 44, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 44,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -1271,14 +1568,22 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
       const TaskConstMeta(debugName: "voice_set_paused", argNames: ["paused"]);
 
   @override
-  Future<bool> crateApiVoiceSetWakeWord({required bool enabled, required String wakePhrase}) {
+  Future<bool> crateApiVoiceSetWakeWord({
+    required bool enabled,
+    required String wakePhrase,
+  }) {
     return handler.executeNormal(
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_bool(enabled, serializer);
           sse_encode_String(wakePhrase, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 45, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 45,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -1291,8 +1596,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
     );
   }
 
-  TaskConstMeta get kCrateApiVoiceSetWakeWordConstMeta =>
-      const TaskConstMeta(debugName: "voice_set_wake_word", argNames: ["enabled", "wakePhrase"]);
+  TaskConstMeta get kCrateApiVoiceSetWakeWordConstMeta => const TaskConstMeta(
+    debugName: "voice_set_wake_word",
+    argNames: ["enabled", "wakePhrase"],
+  );
 
   @override
   Future<VoiceSessionDto> crateApiVoiceStart({required String surfaceId}) {
@@ -1301,7 +1608,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(surfaceId, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 46, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 46,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_voice_session_dto,
@@ -1323,7 +1635,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 47, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 47,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_voice_session_dto,
@@ -1340,7 +1657,9 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
       const TaskConstMeta(debugName: "voice_stop", argNames: []);
 
   @override
-  Stream<VoicePreviewDto> crateApiVoiceSubscribePreview({required String surfaceId}) {
+  Stream<VoicePreviewDto> crateApiVoiceSubscribePreview({
+    required String surfaceId,
+  }) {
     final sink = RustStreamSink<VoicePreviewDto>();
     unawaited(
       handler.executeNormal(
@@ -1349,7 +1668,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
             final serializer = SseSerializer(generalizedFrbRustBinding);
             sse_encode_String(surfaceId, serializer);
             sse_encode_StreamSink_voice_preview_dto_Sse(sink, serializer);
-            pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 48, port: port_);
+            pdeCallFfi(
+              generalizedFrbRustBinding,
+              serializer,
+              funcId: 48,
+              port: port_,
+            );
           },
           codec: SseCodec(
             decodeSuccessData: sse_decode_unit,
@@ -1365,7 +1689,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   TaskConstMeta get kCrateApiVoiceSubscribePreviewConstMeta =>
-      const TaskConstMeta(debugName: "voice_subscribe_preview", argNames: ["surfaceId", "sink"]);
+      const TaskConstMeta(
+        debugName: "voice_subscribe_preview",
+        argNames: ["surfaceId", "sink"],
+      );
 
   @override
   Stream<VoicePublicEventDto> crateApiVoiceSubscribePublic() {
@@ -1376,7 +1703,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
           callFfi: (port_) {
             final serializer = SseSerializer(generalizedFrbRustBinding);
             sse_encode_StreamSink_voice_public_event_dto_Sse(sink, serializer);
-            pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 49, port: port_);
+            pdeCallFfi(
+              generalizedFrbRustBinding,
+              serializer,
+              funcId: 49,
+              port: port_,
+            );
           },
           codec: SseCodec(
             decodeSuccessData: sse_decode_unit,
@@ -1392,7 +1724,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   TaskConstMeta get kCrateApiVoiceSubscribePublicConstMeta =>
-      const TaskConstMeta(debugName: "voice_subscribe_public", argNames: ["sink"]);
+      const TaskConstMeta(
+        debugName: "voice_subscribe_public",
+        argNames: ["sink"],
+      );
 
   @override
   Future<void> crateApiVoiceUnsubscribePreview({required String surfaceId}) {
@@ -1401,7 +1736,12 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(surfaceId, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 50, port: port_);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 50,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -1415,7 +1755,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   TaskConstMeta get kCrateApiVoiceUnsubscribePreviewConstMeta =>
-      const TaskConstMeta(debugName: "voice_unsubscribe_preview", argNames: ["surfaceId"]);
+      const TaskConstMeta(
+        debugName: "voice_unsubscribe_preview",
+        argNames: ["surfaceId"],
+      );
 
   @protected
   AnyhowException dco_decode_AnyhowException(raw) {
@@ -1424,13 +1767,16 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  RustStreamSink<VoicePreviewDto> dco_decode_StreamSink_voice_preview_dto_Sse(raw) {
+  RustStreamSink<VoicePreviewDto> dco_decode_StreamSink_voice_preview_dto_Sse(
+    raw,
+  ) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     throw UnimplementedError();
   }
 
   @protected
-  RustStreamSink<VoicePublicEventDto> dco_decode_StreamSink_voice_public_event_dto_Sse(raw) {
+  RustStreamSink<VoicePublicEventDto>
+  dco_decode_StreamSink_voice_public_event_dto_Sse(raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     throw UnimplementedError();
   }
@@ -1445,7 +1791,8 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   AuditEntryDto dco_decode_audit_entry_dto(raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 10) throw Exception("unexpected arr length: expect 10 but see ${arr.length}");
+    if (arr.length != 10)
+      throw Exception("unexpected arr length: expect 10 but see ${arr.length}");
     return AuditEntryDto(
       seq: dco_decode_u_64(arr[0]),
       actorNodeId: dco_decode_String(arr[1]),
@@ -1464,7 +1811,8 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   AuditExportDto dco_decode_audit_export_dto(raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 5) throw Exception("unexpected arr length: expect 5 but see ${arr.length}");
+    if (arr.length != 5)
+      throw Exception("unexpected arr length: expect 5 but see ${arr.length}");
     return AuditExportDto(
       status: dco_decode_String(arr[0]),
       exportedJson: dco_decode_opt_String(arr[1]),
@@ -1478,7 +1826,8 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   AuditIntegrityDto dco_decode_audit_integrity_dto(raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 6) throw Exception("unexpected arr length: expect 6 but see ${arr.length}");
+    if (arr.length != 6)
+      throw Exception("unexpected arr length: expect 6 but see ${arr.length}");
     return AuditIntegrityDto(
       status: dco_decode_String(arr[0]),
       verified: dco_decode_bool(arr[1]),
@@ -1493,7 +1842,8 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   AuditPageDto dco_decode_audit_page_dto(raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 6) throw Exception("unexpected arr length: expect 6 but see ${arr.length}");
+    if (arr.length != 6)
+      throw Exception("unexpected arr length: expect 6 but see ${arr.length}");
     return AuditPageDto(
       status: dco_decode_String(arr[0]),
       entries: dco_decode_list_audit_entry_dto(arr[1]),
@@ -1544,7 +1894,8 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   CapabilityDto dco_decode_capability_dto(raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 7) throw Exception("unexpected arr length: expect 7 but see ${arr.length}");
+    if (arr.length != 7)
+      throw Exception("unexpected arr length: expect 7 but see ${arr.length}");
     return CapabilityDto(
       id: dco_decode_String(arr[0]),
       summary: dco_decode_String(arr[1]),
@@ -1560,7 +1911,8 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   CommandOutcomeDto dco_decode_command_outcome_dto(raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 16) throw Exception("unexpected arr length: expect 16 but see ${arr.length}");
+    if (arr.length != 16)
+      throw Exception("unexpected arr length: expect 16 but see ${arr.length}");
     return CommandOutcomeDto(
       status: dco_decode_String(arr[0]),
       message: dco_decode_String(arr[1]),
@@ -1591,7 +1943,8 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   GrantEntryDto dco_decode_grant_entry_dto(raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 5) throw Exception("unexpected arr length: expect 5 but see ${arr.length}");
+    if (arr.length != 5)
+      throw Exception("unexpected arr length: expect 5 but see ${arr.length}");
     return GrantEntryDto(
       controllerNodeId: dco_decode_String(arr[0]),
       controllerNodeIdHex: dco_decode_String(arr[1]),
@@ -1634,7 +1987,9 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   @protected
   List<PeerProbeResultDto> dco_decode_list_peer_probe_result_dto(raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
-    return (raw as List<dynamic>).map(dco_decode_peer_probe_result_dto).toList();
+    return (raw as List<dynamic>)
+        .map(dco_decode_peer_probe_result_dto)
+        .toList();
   }
 
   @protected
@@ -1665,7 +2020,8 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   LocalAuthStatusDto dco_decode_local_auth_status_dto(raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 3) throw Exception("unexpected arr length: expect 3 but see ${arr.length}");
+    if (arr.length != 3)
+      throw Exception("unexpected arr length: expect 3 but see ${arr.length}");
     return LocalAuthStatusDto(
       unlocked: dco_decode_bool(arr[0]),
       remainingMs: dco_decode_u_64(arr[1]),
@@ -1677,7 +2033,8 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   NodeStatusDto dco_decode_node_status_dto(raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 23) throw Exception("unexpected arr length: expect 23 but see ${arr.length}");
+    if (arr.length != 23)
+      throw Exception("unexpected arr length: expect 23 but see ${arr.length}");
     return NodeStatusDto(
       running: dco_decode_bool(arr[0]),
       mode: dco_decode_String(arr[1]),
@@ -1745,7 +2102,8 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   OtpEnrollmentDto dco_decode_otp_enrollment_dto(raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 8) throw Exception("unexpected arr length: expect 8 but see ${arr.length}");
+    if (arr.length != 8)
+      throw Exception("unexpected arr length: expect 8 but see ${arr.length}");
     return OtpEnrollmentDto(
       controllerNodeId: dco_decode_String(arr[0]),
       controllerNodeIdHex: dco_decode_String(arr[1]),
@@ -1762,7 +2120,8 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   PairingStartDto dco_decode_pairing_start_dto(raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 10) throw Exception("unexpected arr length: expect 10 but see ${arr.length}");
+    if (arr.length != 10)
+      throw Exception("unexpected arr length: expect 10 but see ${arr.length}");
     return PairingStartDto(
       role: dco_decode_String(arr[0]),
       pattern: dco_decode_String(arr[1]),
@@ -1781,7 +2140,8 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   PairingStatusDto dco_decode_pairing_status_dto(raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 10) throw Exception("unexpected arr length: expect 10 but see ${arr.length}");
+    if (arr.length != 10)
+      throw Exception("unexpected arr length: expect 10 but see ${arr.length}");
     return PairingStatusDto(
       active: dco_decode_bool(arr[0]),
       role: dco_decode_opt_String(arr[1]),
@@ -1800,7 +2160,8 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   PeerDto dco_decode_peer_dto(raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 13) throw Exception("unexpected arr length: expect 13 but see ${arr.length}");
+    if (arr.length != 13)
+      throw Exception("unexpected arr length: expect 13 but see ${arr.length}");
     return PeerDto(
       nodeId: dco_decode_String(arr[0]),
       nodeIdHex: dco_decode_String(arr[1]),
@@ -1822,7 +2183,8 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   PeerProbeResultDto dco_decode_peer_probe_result_dto(raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 3) throw Exception("unexpected arr length: expect 3 but see ${arr.length}");
+    if (arr.length != 3)
+      throw Exception("unexpected arr length: expect 3 but see ${arr.length}");
     return PeerProbeResultDto(
       nodeId: dco_decode_String(arr[0]),
       reachable: dco_decode_bool(arr[1]),
@@ -1834,7 +2196,8 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   ProfileDto dco_decode_profile_dto(raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 5) throw Exception("unexpected arr length: expect 5 but see ${arr.length}");
+    if (arr.length != 5)
+      throw Exception("unexpected arr length: expect 5 but see ${arr.length}");
     return ProfileDto(
       id: dco_decode_String(arr[0]),
       name: dco_decode_String(arr[1]),
@@ -1848,7 +2211,8 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   SettingDto dco_decode_setting_dto(raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 5) throw Exception("unexpected arr length: expect 5 but see ${arr.length}");
+    if (arr.length != 5)
+      throw Exception("unexpected arr length: expect 5 but see ${arr.length}");
     return SettingDto(
       name: dco_decode_String(arr[0]),
       value: dco_decode_u_32(arr[1]),
@@ -1886,7 +2250,8 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   VoicePreviewDto dco_decode_voice_preview_dto(raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 9) throw Exception("unexpected arr length: expect 9 but see ${arr.length}");
+    if (arr.length != 9)
+      throw Exception("unexpected arr length: expect 9 but see ${arr.length}");
     return VoicePreviewDto(
       surfaceId: dco_decode_String(arr[0]),
       heardText: dco_decode_String(arr[1]),
@@ -1904,7 +2269,8 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   VoicePublicEventDto dco_decode_voice_public_event_dto(raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 8) throw Exception("unexpected arr length: expect 8 but see ${arr.length}");
+    if (arr.length != 8)
+      throw Exception("unexpected arr length: expect 8 but see ${arr.length}");
     return VoicePublicEventDto(
       kind: dco_decode_String(arr[0]),
       active: dco_decode_opt_box_autoadd_bool(arr[1]),
@@ -1921,7 +2287,8 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   VoiceSessionDto dco_decode_voice_session_dto(raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 3) throw Exception("unexpected arr length: expect 3 but see ${arr.length}");
+    if (arr.length != 3)
+      throw Exception("unexpected arr length: expect 3 but see ${arr.length}");
     return VoiceSessionDto(
       surfaceId: dco_decode_String(arr[0]),
       micActive: dco_decode_bool(arr[1]),
@@ -1945,7 +2312,8 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  RustStreamSink<VoicePublicEventDto> sse_decode_StreamSink_voice_public_event_dto_Sse(
+  RustStreamSink<VoicePublicEventDto>
+  sse_decode_StreamSink_voice_public_event_dto_Sse(
     SseDeserializer deserializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
@@ -2004,7 +2372,9 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  AuditIntegrityDto sse_decode_audit_integrity_dto(SseDeserializer deserializer) {
+  AuditIntegrityDto sse_decode_audit_integrity_dto(
+    SseDeserializer deserializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_status = sse_decode_String(deserializer);
     var var_verified = sse_decode_bool(deserializer);
@@ -2099,7 +2469,9 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  CommandOutcomeDto sse_decode_command_outcome_dto(SseDeserializer deserializer) {
+  CommandOutcomeDto sse_decode_command_outcome_dto(
+    SseDeserializer deserializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_status = sse_decode_String(deserializer);
     var var_message = sse_decode_String(deserializer);
@@ -2173,7 +2545,9 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  List<AuditEntryDto> sse_decode_list_audit_entry_dto(SseDeserializer deserializer) {
+  List<AuditEntryDto> sse_decode_list_audit_entry_dto(
+    SseDeserializer deserializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
     var len_ = sse_decode_i_32(deserializer);
@@ -2185,7 +2559,9 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  List<CapabilityDto> sse_decode_list_capability_dto(SseDeserializer deserializer) {
+  List<CapabilityDto> sse_decode_list_capability_dto(
+    SseDeserializer deserializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
     var len_ = sse_decode_i_32(deserializer);
@@ -2197,7 +2573,9 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  List<GrantEntryDto> sse_decode_list_grant_entry_dto(SseDeserializer deserializer) {
+  List<GrantEntryDto> sse_decode_list_grant_entry_dto(
+    SseDeserializer deserializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
     var len_ = sse_decode_i_32(deserializer);
@@ -2221,7 +2599,9 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  List<PeerProbeResultDto> sse_decode_list_peer_probe_result_dto(SseDeserializer deserializer) {
+  List<PeerProbeResultDto> sse_decode_list_peer_probe_result_dto(
+    SseDeserializer deserializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
     var len_ = sse_decode_i_32(deserializer);
@@ -2271,7 +2651,9 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  LocalAuthStatusDto sse_decode_local_auth_status_dto(SseDeserializer deserializer) {
+  LocalAuthStatusDto sse_decode_local_auth_status_dto(
+    SseDeserializer deserializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_unlocked = sse_decode_bool(deserializer);
     var var_remainingMs = sse_decode_u_64(deserializer);
@@ -2513,7 +2895,9 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  PeerProbeResultDto sse_decode_peer_probe_result_dto(SseDeserializer deserializer) {
+  PeerProbeResultDto sse_decode_peer_probe_result_dto(
+    SseDeserializer deserializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_nodeId = sse_decode_String(deserializer);
     var var_reachable = sse_decode_bool(deserializer);
@@ -2608,7 +2992,9 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  VoicePublicEventDto sse_decode_voice_public_event_dto(SseDeserializer deserializer) {
+  VoicePublicEventDto sse_decode_voice_public_event_dto(
+    SseDeserializer deserializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_kind = sse_decode_String(deserializer);
     var var_active = sse_decode_opt_box_autoadd_bool(deserializer);
@@ -2650,7 +3036,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  void sse_encode_AnyhowException(AnyhowException self, SseSerializer serializer) {
+  void sse_encode_AnyhowException(
+    AnyhowException self,
+    SseSerializer serializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.message, serializer);
   }
@@ -2696,7 +3085,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  void sse_encode_audit_entry_dto(AuditEntryDto self, SseSerializer serializer) {
+  void sse_encode_audit_entry_dto(
+    AuditEntryDto self,
+    SseSerializer serializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_u_64(self.seq, serializer);
     sse_encode_String(self.actorNodeId, serializer);
@@ -2711,7 +3103,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  void sse_encode_audit_export_dto(AuditExportDto self, SseSerializer serializer) {
+  void sse_encode_audit_export_dto(
+    AuditExportDto self,
+    SseSerializer serializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.status, serializer);
     sse_encode_opt_String(self.exportedJson, serializer);
@@ -2721,7 +3116,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  void sse_encode_audit_integrity_dto(AuditIntegrityDto self, SseSerializer serializer) {
+  void sse_encode_audit_integrity_dto(
+    AuditIntegrityDto self,
+    SseSerializer serializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.status, serializer);
     sse_encode_bool(self.verified, serializer);
@@ -2791,7 +3189,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  void sse_encode_command_outcome_dto(CommandOutcomeDto self, SseSerializer serializer) {
+  void sse_encode_command_outcome_dto(
+    CommandOutcomeDto self,
+    SseSerializer serializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.status, serializer);
     sse_encode_String(self.message, serializer);
@@ -2818,7 +3219,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  void sse_encode_grant_entry_dto(GrantEntryDto self, SseSerializer serializer) {
+  void sse_encode_grant_entry_dto(
+    GrantEntryDto self,
+    SseSerializer serializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.controllerNodeId, serializer);
     sse_encode_String(self.controllerNodeIdHex, serializer);
@@ -2837,7 +3241,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  void sse_encode_list_audit_entry_dto(List<AuditEntryDto> self, SseSerializer serializer) {
+  void sse_encode_list_audit_entry_dto(
+    List<AuditEntryDto> self,
+    SseSerializer serializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_32(self.length, serializer);
     for (final item in self) {
@@ -2846,7 +3253,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  void sse_encode_list_capability_dto(List<CapabilityDto> self, SseSerializer serializer) {
+  void sse_encode_list_capability_dto(
+    List<CapabilityDto> self,
+    SseSerializer serializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_32(self.length, serializer);
     for (final item in self) {
@@ -2855,7 +3265,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  void sse_encode_list_grant_entry_dto(List<GrantEntryDto> self, SseSerializer serializer) {
+  void sse_encode_list_grant_entry_dto(
+    List<GrantEntryDto> self,
+    SseSerializer serializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_32(self.length, serializer);
     for (final item in self) {
@@ -2885,21 +3298,32 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  void sse_encode_list_prim_u_8_loose(List<int> self, SseSerializer serializer) {
+  void sse_encode_list_prim_u_8_loose(
+    List<int> self,
+    SseSerializer serializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_32(self.length, serializer);
-    serializer.buffer.putUint8List(self is Uint8List ? self : Uint8List.fromList(self));
+    serializer.buffer.putUint8List(
+      self is Uint8List ? self : Uint8List.fromList(self),
+    );
   }
 
   @protected
-  void sse_encode_list_prim_u_8_strict(Uint8List self, SseSerializer serializer) {
+  void sse_encode_list_prim_u_8_strict(
+    Uint8List self,
+    SseSerializer serializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_32(self.length, serializer);
     serializer.buffer.putUint8List(self);
   }
 
   @protected
-  void sse_encode_list_profile_dto(List<ProfileDto> self, SseSerializer serializer) {
+  void sse_encode_list_profile_dto(
+    List<ProfileDto> self,
+    SseSerializer serializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_32(self.length, serializer);
     for (final item in self) {
@@ -2908,7 +3332,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  void sse_encode_list_setting_dto(List<SettingDto> self, SseSerializer serializer) {
+  void sse_encode_list_setting_dto(
+    List<SettingDto> self,
+    SseSerializer serializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_32(self.length, serializer);
     for (final item in self) {
@@ -2917,7 +3344,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  void sse_encode_local_auth_status_dto(LocalAuthStatusDto self, SseSerializer serializer) {
+  void sse_encode_local_auth_status_dto(
+    LocalAuthStatusDto self,
+    SseSerializer serializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_bool(self.unlocked, serializer);
     sse_encode_u_64(self.remainingMs, serializer);
@@ -2925,7 +3355,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  void sse_encode_node_status_dto(NodeStatusDto self, SseSerializer serializer) {
+  void sse_encode_node_status_dto(
+    NodeStatusDto self,
+    SseSerializer serializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_bool(self.running, serializer);
     sse_encode_String(self.mode, serializer);
@@ -3013,7 +3446,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  void sse_encode_otp_enrollment_dto(OtpEnrollmentDto self, SseSerializer serializer) {
+  void sse_encode_otp_enrollment_dto(
+    OtpEnrollmentDto self,
+    SseSerializer serializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.controllerNodeId, serializer);
     sse_encode_String(self.controllerNodeIdHex, serializer);
@@ -3026,7 +3462,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  void sse_encode_pairing_start_dto(PairingStartDto self, SseSerializer serializer) {
+  void sse_encode_pairing_start_dto(
+    PairingStartDto self,
+    SseSerializer serializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.role, serializer);
     sse_encode_String(self.pattern, serializer);
@@ -3041,7 +3480,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  void sse_encode_pairing_status_dto(PairingStatusDto self, SseSerializer serializer) {
+  void sse_encode_pairing_status_dto(
+    PairingStatusDto self,
+    SseSerializer serializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_bool(self.active, serializer);
     sse_encode_opt_String(self.role, serializer);
@@ -3074,7 +3516,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  void sse_encode_peer_probe_result_dto(PeerProbeResultDto self, SseSerializer serializer) {
+  void sse_encode_peer_probe_result_dto(
+    PeerProbeResultDto self,
+    SseSerializer serializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.nodeId, serializer);
     sse_encode_bool(self.reachable, serializer);
@@ -3125,7 +3570,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  void sse_encode_voice_preview_dto(VoicePreviewDto self, SseSerializer serializer) {
+  void sse_encode_voice_preview_dto(
+    VoicePreviewDto self,
+    SseSerializer serializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.surfaceId, serializer);
     sse_encode_String(self.heardText, serializer);
@@ -3139,7 +3587,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  void sse_encode_voice_public_event_dto(VoicePublicEventDto self, SseSerializer serializer) {
+  void sse_encode_voice_public_event_dto(
+    VoicePublicEventDto self,
+    SseSerializer serializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.kind, serializer);
     sse_encode_opt_box_autoadd_bool(self.active, serializer);
@@ -3152,7 +3603,10 @@ class OfoRustLibApiImpl extends OfoRustLibApiImplPlatform implements OfoRustLibA
   }
 
   @protected
-  void sse_encode_voice_session_dto(VoiceSessionDto self, SseSerializer serializer) {
+  void sse_encode_voice_session_dto(
+    VoiceSessionDto self,
+    SseSerializer serializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.surfaceId, serializer);
     sse_encode_bool(self.micActive, serializer);

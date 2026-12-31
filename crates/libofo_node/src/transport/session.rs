@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ofo_proto::{PROTOCOL_VERSION, ProtoError, pb};
+use ofo_proto::{PROTOCOL_VERSION, ProstMessage, ProtoError, pb};
 use tokio::time::{Instant as TokioInstant, sleep_until, timeout};
 
 use crate::clock::{
@@ -220,12 +220,16 @@ impl ControllerSession {
                         "expected CapabilityList reply from Target",
                     )));
                 };
-                let (_, computed_hash) = list.encode_with_manifest_hash();
+                let (encoded, computed_hash) = list.encode_with_manifest_hash();
                 if computed_hash != remote_hash {
                     return Err(TransportError::Io(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "CapabilityList hash did not match Target Hello manifest_hash",
                     )));
+                }
+                if let Some(cdb) = node.controller_db() {
+                    let _ =
+                        cdb.set_peer_capabilities(sess.ik.peer_node_id(), &computed_hash, &encoded);
                 }
                 Some(list)
             }
@@ -497,6 +501,70 @@ impl ControllerSession {
             }
         }
     }
+}
+
+/// Returns the locally cached 32-byte BLAKE3 capability `manifest_hash` for an active Peer.
+pub fn cached_peer_manifest_hash(node: &OfoNode, peer_node_id: &[u8; 32]) -> Option<[u8; 32]> {
+    node.controller_db()
+        .and_then(|cdb| cdb.peer_manifest_hash(peer_node_id).ok().flatten())
+}
+
+/// Decodes and returns the cached `pb::CapabilityList` for an active Peer from `controller.db`.
+pub fn cached_peer_capabilities(
+    node: &OfoNode,
+    peer_node_id: &[u8; 32],
+) -> Option<pb::CapabilityList> {
+    let (_, bytes) = node
+        .controller_db()?
+        .peer_capabilities(peer_node_id)
+        .ok()
+        .flatten()?;
+    pb::CapabilityList::decode(bytes.as_slice()).ok()
+}
+
+/// Invalidates a Peer's cached capability manifest if the Target replied with
+/// `ERROR_CODE_UNKNOWN_CAPABILITY`. Never retries the command.
+pub fn clear_peer_capabilities_if_unknown(
+    node: &OfoNode,
+    peer_node_id: &[u8; 32],
+    reply: &pb::Frame,
+) {
+    if matches!(
+        reply.body.as_ref(),
+        Some(pb::frame::Body::Error(err))
+            if err.code == pb::ErrorCode::UnknownCapability as i32
+    ) && let Some(cdb) = node.controller_db()
+    {
+        let _ = cdb.clear_peer_capabilities(peer_node_id);
+    }
+}
+
+/// Persists a Peer's grant list into `controller.db` for **UI-only** offline display.
+///
+/// Never used to gate, deny, or short-circuit commands — the Target is always the sole authority.
+pub fn cache_peer_grants(node: &OfoNode, peer_node_id: &[u8; 32], grants: &[pb::PolicyGrantEntry]) {
+    if let Some(cdb) = node.controller_db() {
+        let encoded = pb::PolicyQueryResponse {
+            grants: grants.to_vec(),
+        }
+        .encode_to_vec();
+        let _ = cdb.set_peer_grants_cache(peer_node_id, &encoded);
+    }
+}
+
+/// Reads the **UI-only** cached grant list for a Peer from `controller.db`, if present and valid.
+pub fn cached_peer_grants(
+    node: &OfoNode,
+    peer_node_id: &[u8; 32],
+) -> Option<Vec<pb::PolicyGrantEntry>> {
+    let bytes = node
+        .controller_db()?
+        .peer_grants_cache(peer_node_id)
+        .ok()
+        .flatten()?;
+    pb::PolicyQueryResponse::decode(bytes.as_slice())
+        .ok()
+        .map(|resp| resp.grants)
 }
 
 fn extract_token_state(frame: &pb::Frame, now_ms: u64) -> Option<([u8; 16], u64)> {

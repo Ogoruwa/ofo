@@ -216,7 +216,7 @@ void main() {
     expect(find.byType(BottomSheet), findsNothing);
   });
 
-  testWidgets("ephemeral Heard to Dispatched transcript appears above the speak button", (
+  testWidgets("ephemeral Command receipt appears above the speak button", (
     tester,
   ) async {
     final bridge = StubOfoBridge.dual();
@@ -238,11 +238,12 @@ void main() {
     final preview = find.byKey(const Key("voice_preview_banner"));
     final trigger = find.byKey(const Key("voice_trigger_button"));
     expect(preview, findsOneWidget);
-    expect(find.textContaining("Heard → Dispatched"), findsOneWidget);
-    expect(find.textContaining("mute audio → Muting audio"), findsOneWidget);
+    expect(find.text("Command receipt"), findsOneWidget);
+    expect(find.text("mute audio"), findsOneWidget);
+    expect(find.text("Muting audio"), findsOneWidget);
     expect(tester.getBottomLeft(preview).dy, lessThanOrEqualTo(tester.getTopLeft(trigger).dy));
 
-    await tester.tap(find.byTooltip("Dismiss preview"));
+    await tester.tap(find.byTooltip("Dismiss receipt"));
     await tester.pump();
     expect(find.byKey(const Key("voice_preview_banner")), findsNothing);
   });
@@ -254,23 +255,23 @@ void main() {
     addTearDown(bridge.dispose);
     final container = await _pumpHome(tester, bridge);
 
-    container.read(voiceCaptureStateProvider.notifier).set(VoiceCaptureState.listeningEnded);
+    container.read(voiceStateProvider.notifier).set(VoiceCaptureState.listeningEnded);
     await tester.pump();
     expect(find.text("Processing"), findsOneWidget);
 
-    container.read(voiceCaptureStateProvider.notifier).set(VoiceCaptureState.awaitingConfirmation);
+    container.read(voiceStateProvider.notifier).set(VoiceCaptureState.awaitingConfirmation);
     await tester.pump();
     expect(find.text("Awaiting confirmation"), findsOneWidget);
 
     container
-        .read(voiceIssueProvider.notifier)
-        .set(
+        .read(voiceStateProvider.notifier)
+        .setIssue(
           const VoiceIssue(
             kind: VoiceIssueKind.microphone,
             message: "Microphone access is needed. Allow it in Settings, or type instead.",
           ),
         );
-    container.read(voiceCaptureStateProvider.notifier).set(VoiceCaptureState.unavailable);
+    container.read(voiceStateProvider.notifier).set(VoiceCaptureState.unavailable);
     await tester.pump();
     expect(find.text("Microphone needed"), findsOneWidget);
     expect(find.byKey(const Key("voice_issue_card")), findsOneWidget);
@@ -286,10 +287,69 @@ void main() {
 
     // Daemon-disconnected is derived from NodeStatusDto.running == false.
     container.read(nodeStatusProvider.notifier).set(_status(running: false));
-    container.read(voiceCaptureStateProvider.notifier).clear();
+    container.read(voiceStateProvider.notifier).clear();
     await tester.pump();
     expect(find.text("Ọfọ isn't running on this device"), findsWidgets);
     expect(find.byKey(const Key("voice_issue_primary")), findsOneWidget);
+  });
+
+  testWidgets("listening timeout resets to idle with a notice and never flashes Processing", (
+    tester,
+  ) async {
+    final bridge = StubOfoBridge.dual();
+    addTearDown(bridge.dispose);
+    final container = await _pumpHome(tester, bridge);
+
+    final seen = <VoiceCaptureState>[];
+    final sub = container.listen<VoiceCaptureState>(
+      voiceStateProvider.select((s) => s.capture),
+      (_, next) => seen.add(next),
+    );
+    addTearDown(sub.close);
+
+    bridge.emitVoiceEvent(const VoicePublicEventDto(kind: "mic_active", active: true));
+    bridge.emitVoiceEvent(const VoicePublicEventDto(kind: "listening_started"));
+    await tester.pump();
+    expect(find.text("Listening"), findsOneWidget);
+
+    // Mirror the exact event order emitted by Rust `VoiceController::check_timeout()`.
+    bridge.emitVoiceEvent(const VoicePublicEventDto(kind: "timed_out", succeeded: false));
+    bridge.emitVoiceEvent(const VoicePublicEventDto(kind: "completed", succeeded: false));
+    bridge.emitVoiceEvent(const VoicePublicEventDto(kind: "mic_active", active: false));
+    await tester.pump();
+
+    expect(seen, isNot(contains(VoiceCaptureState.listeningEnded)));
+    expect(find.text("Tap to speak"), findsOneWidget);
+    expect(
+      find.text("Listening timed out after 30 seconds. Tap to try again."),
+      findsOneWidget,
+    );
+    expect(find.text("Microphone needed"), findsNothing);
+    await tester.pump(const Duration(milliseconds: 50));
+    container.dispose();
+  });
+
+  testWidgets("CaptureTimedOut from voiceStop shows timeout notice instead of mic permission", (
+    tester,
+  ) async {
+    final bridge = _TimeoutStopBridge();
+    addTearDown(bridge.dispose);
+    final container = await _pumpHome(tester, bridge);
+
+    container.read(voiceStateProvider.notifier).set(VoiceCaptureState.listening);
+    await tester.pump();
+
+    await container.read(voiceStateProvider.notifier).toggleTapCapture();
+    await tester.pump();
+
+    expect(find.text("Tap to speak"), findsOneWidget);
+    expect(
+      find.text("Listening timed out after 30 seconds. Tap to try again."),
+      findsOneWidget,
+    );
+    expect(find.text("Microphone needed"), findsNothing);
+    await tester.pump(const Duration(milliseconds: 50));
+    container.dispose();
   });
 
   testWidgets("node status distinguishes hidden, offline, and daemon-disconnected", (tester) async {
@@ -400,4 +460,14 @@ void main() {
     expect(tester.getCenter(trigger), before);
     expect(find.byKey(const Key("home_scroll_view")), findsOneWidget);
   });
+}
+
+class _TimeoutStopBridge extends StubOfoBridge {
+  _TimeoutStopBridge()
+    : super(peerCount: 3, shortNodeId: "7C4E-91A2", nodeIdPhrase: "Ada Nne Ofo Udo");
+
+  @override
+  Future<VoiceSessionDto> voiceStop() async {
+    throw StateError("microphone capture exceeded maximum duration of 30000 ms (code 2)");
+  }
 }

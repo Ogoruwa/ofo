@@ -86,19 +86,22 @@
 │   └── proto/ofo/       # Canonical Protocol Buffers schema (ofo.proto)
 ├── docs/
 │   ├── architecture.md              # Guiding principle, security invariants, terminology, copy rules
+│   ├── capabilities.md              # Per-platform capability support matrix and command templates
+│   ├── ipc.md                       # Local desktop IPC (`control.sock` & `admin.sock`) contract
 │   ├── quickstart.md                # Setting up and running compiled targets on each platform
 │   ├── building.md                  # Building from source, feature flags, env vars, and xtask reference
-│   ├── platforms.md                 # Cross-platform feature matrix, known issues, and untested targets
+│   ├── platforms.md                 # Cross-platform runtime support matrix and open OS issues
 │   ├── voice-pack.md                # Voice-pack prep, bpe.vocab export, and fail-closed BLAKE3/CI gates
 │   ├── wire-protocol.md             # Wire framing, Noise handshakes, and BLAKE3 key-derivation spec
 │   └── vectors/ofo-vectors.json     # Runtime-generated Noise, SAS, node_id, and KDF test vectors
 ├── tools/
+│   ├── bundle_voice_pack.py         # Packages verified offline voice-pack archives
 │   ├── check_voice_pack_release.py  # Fail-closed CI gate requiring bundled models to be "cleared"
 │   ├── gen_voice_manifest.py        # Generates crates/ofo-voice/src/generated/models_manifest.rs
 │   ├── export_bpe_vocab.py          # Deterministic SentencePiece bpe.model -> bpe.vocab exporter
 │   ├── vector-gen/                  # Pinned vector generator (`ofo-vectors`) & negative handshake tests
 │   └── vector_check.py              # Independent from-spec Python Noise-BLAKE3 & KDF verifier (no snow)
-├── xtask/               # Vectors, FFI codegen/builds/checks, and voice manifest/release commands
+├── xtask/               # CI, vectors, FFI codegen/builds/checks, and voice manifest/release commands
 └── ui/                  # Flutter client (`ofo_ozi`) for mobile, desktop, Quick Actions, and mini-HUD
 ```
 
@@ -109,13 +112,17 @@
 | Document | Audience / Scope |
 | --- | --- |
 | [docs/architecture.md](docs/architecture.md) | Guiding principle, terminology, *Measured Authority* copy/visual rules, security invariants |
+| [docs/capabilities.md](docs/capabilities.md) | Per-platform capability support matrix and command templates |
+| [docs/ipc.md](docs/ipc.md) | Local desktop IPC (`control.sock` & `admin.sock`) op names, auth gates, and socket contracts |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Building, testing, and verifying the Rust workspace, `ofod`, and CLI |
-| [ui/README.md](ui/README.md) | Flutter client (`ofo_ozi`), `OfoBridge`, mobile FFI builds, and UI tests |
+| [ui/README.md](ui/README.md) | Flutter client (`ofo_ozi`) overview, voice, and security |
+| [ui/docs/building.md](ui/docs/building.md) | Flutter client builds, mobile FFI, FRB/proto/`build_runner` codegen, and asset generation |
+| [ui/docs/bridges.md](ui/docs/bridges.md) | Dart bridge contracts and desktop/mobile/stub mapping |
 | [docs/voice-pack.md](docs/voice-pack.md) | Voice-pack directory layout, `bpe.vocab` export, BLAKE3 & release gates |
 | [docs/wire-protocol.md](docs/wire-protocol.md) | Wire framing, Noise handshakes, and BLAKE3 key-derivation spec |
 | [docs/quickstart.md](docs/quickstart.md) | Setting up and running compiled targets on each platform, pairing, and key notes |
 | [docs/building.md](docs/building.md) | Building from source, Cargo feature flags, OS keyring backends, and `xtask` commands |
-| [docs/platforms.md](docs/platforms.md) | Cross-platform feature matrix, known build quirks, and unimplemented items |
+| [docs/platforms.md](docs/platforms.md) | Cross-platform runtime support matrix and unimplemented OS features |
 | [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | Licenses and attribution for bundled models and native libraries |
 | [AGENTS.md](AGENTS.md) | Engineering, security, terminology, and copy rules for AI coding agents |
 
@@ -123,7 +130,6 @@
 
 ## Build Phases
 
-* **Phase 3:** `ofo-voice` native pipeline + Flutter UI, Quick Actions, and desktop mini-HUD *(core complete; remaining voice/audio polish moved to Phase 6)*.
 * **Phase 4:** Windows (`Job Objects`) and macOS Targets, Linux `ofo-elevate` with non-interruptible `pkg.install`, and OS-sandboxed Plugins.
 * **Phase 5:** Cross-platform OS-bonded BLE GATT transport with framing and window/ACK flow control ([third_party/ble.md](third_party/ble.md)).
 * **Phase 6:** Opt-in schema-constrained local LLM fallback and draft wizard; deferred Phase 3 voice/audio items (CoreML/XNNPACK execution provider benchmarking — never NNAPI, live speaker verification enrollment, `ng-voice` benchmark) and the thin local web client ([third_party/web.md](third_party/web.md)).

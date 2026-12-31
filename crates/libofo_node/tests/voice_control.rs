@@ -420,6 +420,35 @@ fn proactive_timeout_fires_with_zero_incoming_frames_and_never_runs_stt() {
     assert!(!vc.is_mic_active());
     assert_eq!(stt_calls.get(), 0, "timeout must not trigger STT");
 
+    // Timeout must emit TimedOut -> Completed(succeeded=false) -> MicActive(false)
+    // and must NOT emit ListeningEnded (which flashes "Processing" in UIs).
+    let mut events = Vec::new();
+    while let Ok(ev) = pub_rx.try_recv() {
+        events.push(ev);
+    }
+    assert!(
+        matches!(events.first(), Some(VoiceControlEvent::TimedOut)),
+        "expected TimedOut first, got {events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            VoiceControlEvent::Lifecycle(VoiceLifecycleEvent::ListeningEnded { .. })
+        )),
+        "timeout must not emit ListeningEnded, got {events:?}"
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        VoiceControlEvent::Lifecycle(VoiceLifecycleEvent::Completed {
+            succeeded: false,
+            ..
+        })
+    )));
+    assert!(matches!(
+        events.last(),
+        Some(VoiceControlEvent::MicActive { active: false })
+    ));
+
     // Subsequent stop fails because capture was already expired & wiped.
     let mut voice_pipe = VoicePipeline::new(
         true,

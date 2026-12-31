@@ -91,7 +91,7 @@ cargo run --offline -p ofo-cli -- --data-dir /tmp/ofo-dev voice listen
 
 ## 4. Flutter Client (**Ọfọ Ozi** — Desktop, Android, iOS, Web)
 
-All UI build steps, mobile FFI packaging (`cargo xtask ffi android` / `cargo xtask ffi ios`), Dart/FRB codegen, and asset generation live in [../ui/building.md](../ui/building.md).
+All UI build steps, mobile FFI packaging (`cargo xtask ffi android` / `cargo xtask ffi ios`), Dart/FRB codegen, and asset generation live in [../ui/docs/building.md](../ui/docs/building.md).
 
 ---
 

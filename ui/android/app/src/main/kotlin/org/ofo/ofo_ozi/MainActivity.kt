@@ -45,7 +45,7 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         OfoNodeForegroundService.initAndroidContext(this)
         OfoOziKeystoreEnvelope.initNative()
-        
+
         val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, FGS_CHANNEL)
         fgsChannel = channel
 

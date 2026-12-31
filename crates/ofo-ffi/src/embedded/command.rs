@@ -316,16 +316,10 @@ impl EmbeddedNode {
         if cap == CapabilityId::ControlKill {
             return target;
         }
-        if let Some(raw) = text {
-            let lower = raw.trim().to_ascii_lowercase();
-            if lower.contains("this device")
-                || lower.contains("my device")
-                || lower.contains("myself")
-                || lower.contains("self")
-                || lower.contains("local")
-            {
-                return target;
-            }
+        if let Some(raw) = text
+            && libofo_node::mentions_local_target(raw)
+        {
+            return target;
         }
         let self_id = self.self_id();
         let is_self_target = matches!(&target, TargetRef::Node(n) if n.node_id == self_id);
@@ -338,7 +332,7 @@ impl EmbeddedNode {
             && active_id != self_id
             && let Some(peer) = self.find_controller_peer(&active_id)
         {
-            let label = libofo_node::format_peer_label(&peer.name, &peer.display_id);
+            let label = peer_label_or_short(&peer.name, &peer.display_id);
             target = TargetRef::Node(ofo_controller::ResolvedNode {
                 node_id: active_id,
                 display_name: label,

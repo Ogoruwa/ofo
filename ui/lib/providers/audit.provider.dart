@@ -37,72 +37,62 @@ final auditHealthProvider = NotifierProvider<AuditHealthNotifier, AuditHealthSta
   AuditHealthNotifier.new,
 );
 
-class AuditFilterNotifier extends Notifier<AuditFilter> {
-  @override
-  AuditFilter build() => AuditFilter.all;
+/// Combined filter state for the Audit Ledger.
+class AuditFilters {
+  final AuditFilter filter;
+  final (int, int) tierRange;
+  final AuditRoleFilter roleFilter;
+  final AuditTimeSort timeSort;
+  final AuditTimeRange timeRange;
 
-  void set(AuditFilter value) {
-    state = value;
+  const AuditFilters({
+    this.filter = AuditFilter.all,
+    this.tierRange = (0, 4),
+    this.roleFilter = AuditRoleFilter.all,
+    this.timeSort = AuditTimeSort.newest,
+    this.timeRange = AuditTimeRange.any,
+  });
+
+  AuditFilters copyWith({
+    AuditFilter? filter,
+    (int, int)? tierRange,
+    AuditRoleFilter? roleFilter,
+    AuditTimeSort? timeSort,
+    AuditTimeRange? timeRange,
+  }) {
+    return AuditFilters(
+      filter: filter ?? this.filter,
+      tierRange: tierRange ?? this.tierRange,
+      roleFilter: roleFilter ?? this.roleFilter,
+      timeSort: timeSort ?? this.timeSort,
+      timeRange: timeRange ?? this.timeRange,
+    );
   }
 }
 
-final auditFilterProvider = NotifierProvider<AuditFilterNotifier, AuditFilter>(
-  AuditFilterNotifier.new,
-);
-
-/// Selected inclusive tier range `(minTier, maxTier)` for the Audit Ledger filter (`0..=4`).
-class AuditTierRangeNotifier extends Notifier<(int, int)> {
+class AuditFiltersNotifier extends Notifier<AuditFilters> {
   @override
-  (int, int) build() => (0, 4);
+  AuditFilters build() => const AuditFilters();
 
-  void set(int minTier, int maxTier) {
+  void setFilter(AuditFilter value) => state = state.copyWith(filter: value);
+
+  void setTierRange(int minTier, int maxTier) {
     final lo = minTier.clamp(0, 4);
     final hi = maxTier.clamp(lo, 4);
-    state = (lo, hi);
+    state = state.copyWith(tierRange: (lo, hi));
   }
+
+  void setRoleFilter(AuditRoleFilter value) => state = state.copyWith(roleFilter: value);
+
+  void setTimeSort(AuditTimeSort value) => state = state.copyWith(timeSort: value);
+
+  void setTimeRange(AuditTimeRange value) => state = state.copyWith(timeRange: value);
+
+  void reset() => state = const AuditFilters();
 }
 
-final auditTierRangeProvider = NotifierProvider<AuditTierRangeNotifier, (int, int)>(
-  AuditTierRangeNotifier.new,
-);
-
-class AuditRoleFilterNotifier extends Notifier<AuditRoleFilter> {
-  @override
-  AuditRoleFilter build() => AuditRoleFilter.all;
-
-  void set(AuditRoleFilter value) {
-    state = value;
-  }
-}
-
-final auditRoleFilterProvider = NotifierProvider<AuditRoleFilterNotifier, AuditRoleFilter>(
-  AuditRoleFilterNotifier.new,
-);
-
-class AuditTimeSortNotifier extends Notifier<AuditTimeSort> {
-  @override
-  AuditTimeSort build() => AuditTimeSort.newest;
-
-  void set(AuditTimeSort value) {
-    state = value;
-  }
-}
-
-final auditTimeSortProvider = NotifierProvider<AuditTimeSortNotifier, AuditTimeSort>(
-  AuditTimeSortNotifier.new,
-);
-
-class AuditTimeRangeNotifier extends Notifier<AuditTimeRange> {
-  @override
-  AuditTimeRange build() => AuditTimeRange.any;
-
-  void set(AuditTimeRange value) {
-    state = value;
-  }
-}
-
-final auditTimeRangeProvider = NotifierProvider<AuditTimeRangeNotifier, AuditTimeRange>(
-  AuditTimeRangeNotifier.new,
+final auditFiltersProvider = NotifierProvider<AuditFiltersNotifier, AuditFilters>(
+  AuditFiltersNotifier.new,
 );
 
 class AuditNotifier extends Notifier<AuditChainState> {
@@ -279,11 +269,12 @@ final auditProvider = NotifierProvider<AuditNotifier, AuditChainState>(AuditNoti
 
 final filteredAuditEntriesProvider = Provider<List<AuditEntry>>((ref) {
   final entries = ref.watch(auditProvider.select((s) => s.entries));
-  final filter = ref.watch(auditFilterProvider);
-  final tierRange = ref.watch(auditTierRangeProvider);
-  final roleFilter = ref.watch(auditRoleFilterProvider);
-  final timeSort = ref.watch(auditTimeSortProvider);
-  final timeRange = ref.watch(auditTimeRangeProvider);
+  final filters = ref.watch(auditFiltersProvider);
+  final filter = filters.filter;
+  final tierRange = filters.tierRange;
+  final roleFilter = filters.roleFilter;
+  final timeSort = filters.timeSort;
+  final timeRange = filters.timeRange;
 
   final filtered = switch (filter) {
     AuditFilter.all => entries.toList(),

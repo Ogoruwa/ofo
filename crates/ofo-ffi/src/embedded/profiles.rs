@@ -130,87 +130,16 @@ impl EmbeddedNode {
     /// non-revoked Peers (Controller/Dual only). Updates `last_seen_unix_ms` and authenticated
     /// endpoints on success; never evicts cached endpoints on failure.
     pub async fn probe_peers(&self) -> Result<Vec<crate::api::PeerProbeResultDto>> {
-        let Some(cdb) = self.node.controller_db() else {
-            return Ok(Vec::new());
-        };
-        let peers = cdb.list_peers(false)?;
-        if peers.is_empty() {
-            return Ok(Vec::new());
-        }
-        let warm_cache = self
-            .runtime
-            .warm_cache()
-            .or_else(|| self.warm_cache.clone())
-            .unwrap_or_default();
-        let neg_cache = self.runtime.negative_cache().unwrap_or_default();
-        let mut set = tokio::task::JoinSet::new();
-        for peer in peers {
-            let node_c = std::sync::Arc::clone(&self.node);
-            let warm_c = std::sync::Arc::clone(&warm_cache);
-            let neg_c = std::sync::Arc::clone(&neg_cache);
-            let clock_c = std::sync::Arc::clone(&self.clock);
-            set.spawn(async move {
-                let probe_timeout = std::time::Duration::from_millis(2_500);
-                let res = tokio::time::timeout(probe_timeout, async {
-                    let ik = libofo_node::transport::connect_ik_happy_eyeballs(
-                        &node_c,
-                        &peer.node_id,
-                        &warm_c,
-                        &neg_c,
-                        libofo_node::transport::HappyEyeballsConfig {
-                            cached_head_start_ms: 350,
-                            total_budget_ms: 2_200,
-                            ..libofo_node::transport::HappyEyeballsConfig::default()
-                        },
-                    )
-                    .await?;
-                    let (mut sess, _) = libofo_node::ControllerSession::open_over_ik(
-                        &node_c,
-                        ik,
-                        None,
-                        libofo_node::transport::ControllerSessionConfig::from_settings(
-                            &node_c.settings(),
-                        ),
-                        clock_c,
-                    )
-                    .await?;
-                    sess.send_keepalive().await?;
-                    Ok::<(), libofo_node::transport::TransportError>(())
-                })
-                .await;
-                let reachable = matches!(res, Ok(Ok(())));
-                let last_seen_unix_ms = if reachable {
-                    let now = now_unix_ms();
-                    if let Some(cdb) = node_c.controller_db() {
-                        let _ = cdb.touch_peer_last_seen(&peer.node_id, now);
-                    }
-                    if let Some(tdb) = node_c.target_db() {
-                        let _ = tdb.touch_controller_last_seen(&peer.node_id, now);
-                    }
-                    now
-                } else {
-                    node_c
-                        .controller_db()
-                        .and_then(|db| db.peer_last_seen_map().ok())
-                        .and_then(|m| m.get(&peer.node_id).copied())
-                        .unwrap_or(0)
-                        .max(peer.paired_at_unix_ms)
-                };
-                crate::api::PeerProbeResultDto {
-                    node_id: peer.display_id,
-                    reachable,
-                    last_seen_unix_ms,
-                }
-            });
-        }
-        let mut out = Vec::new();
-        while let Some(joined) = set.join_next().await {
-            if let Ok(item) = joined {
-                out.push(item);
-            }
-        }
-        out.sort_by(|a, b| a.node_id.cmp(&b.node_id));
-        Ok(out)
+        let results =
+            libofo_node::probe_peers(&self.runtime, std::sync::Arc::clone(&self.clock)).await;
+        Ok(results
+            .into_iter()
+            .map(|r| crate::api::PeerProbeResultDto {
+                node_id: r.display_id,
+                reachable: r.reachable,
+                last_seen_unix_ms: r.last_seen_unix_ms,
+            })
+            .collect())
     }
 
     pub fn revoke_peer(&self, node_id: &str) -> Result<Vec<PeerDto>> {
@@ -365,7 +294,7 @@ impl EmbeddedNode {
 
     pub fn list_grants(&self) -> Result<Vec<GrantEntryDto>> {
         let Some(tdb) = self.node.target_db() else {
-            return Ok(Vec::new());
+            bail!("Grants are only available on target or dual nodes.");
         };
         let display_by_id: std::collections::HashMap<[u8; 32], String> = tdb
             .list_paired_controllers(true)
@@ -529,8 +458,10 @@ impl EmbeddedNode {
         setting_dtos(&self.node.settings())
     }
 
-    /// Range-checked by the node. No unlock: none of these are security values.
+    /// Range-checked by the node. Requires fresh local unlock (matches `admin.settings.set`).
     pub fn set_setting(&self, name: &str, value: u32) -> Result<Vec<SettingDto>> {
+        self.require_fresh_unlock()
+            .context("Unlock this device to change node settings.")?;
         let next = self
             .node
             .update_settings(&[(name, u64::from(value))])
@@ -819,23 +750,35 @@ impl EmbeddedNode {
             bail!("No paired peer matches `{ident}`.");
         };
         let neg = std::sync::Arc::new(libofo_node::NegativeEndpointCache::default());
-        let (mut sess, _) = libofo_node::open_session_happy_eyeballs(
+        let (grants, from_cache) = match libofo_node::open_session_happy_eyeballs(
             &self.node,
             &peer_id,
             warm,
             &neg,
             libofo_node::HappyEyeballsConfig::default(),
-            None,
+            libofo_node::cached_peer_manifest_hash(&self.node, &peer_id),
             libofo_node::ControllerSessionConfig::from_settings(&self.node.settings()),
             std::sync::Arc::new(libofo_node::BoottimeClockSource),
         )
         .await
-        .map_err(|e| anyhow!("Could not reach peer to query policies: {e}"))?;
-        let grants = sess
-            .query_grants()
-            .await
-            .map_err(|e| anyhow!("Could not query policies from peer: {e}"))?;
+        {
+            Ok((mut sess, _)) => match sess.query_grants().await {
+                Ok(g) => {
+                    libofo_node::cache_peer_grants(&self.node, &peer_id, &g);
+                    (g, false)
+                }
+                Err(e) => match libofo_node::cached_peer_grants(&self.node, &peer_id) {
+                    Some(cached) => (cached, true),
+                    None => bail!("Could not query policies from peer: {e}"),
+                },
+            },
+            Err(e) => match libofo_node::cached_peer_grants(&self.node, &peer_id) {
+                Some(cached) => (cached, true),
+                None => bail!("Could not reach peer to query policies: {e}"),
+            },
+        };
         let self_hex = hex::encode(self.self_id());
+        let cache_label = if from_cache { "cached" } else { "" };
         Ok(grants
             .into_iter()
             .map(|g| GrantEntryDto {
@@ -843,7 +786,7 @@ impl EmbeddedNode {
                 controller_node_id_hex: self_hex.clone(),
                 capability: g.capability,
                 grant: g.grant,
-                label: String::new(),
+                label: cache_label.to_owned(),
             })
             .collect())
     }

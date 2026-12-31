@@ -29,4 +29,8 @@ pub use pairing::{
     FnSasApproval, PairingCoordinator, PairingOutcome, QrPairingPayload, RejectSasApproval,
     SasApprovalHook, pair_with_qr, pair_with_short_code,
 };
-pub use session::{ControllerSession, ControllerSessionConfig, dispatch_kill_resilient};
+pub use session::{
+    ControllerSession, ControllerSessionConfig, cache_peer_grants, cached_peer_capabilities,
+    cached_peer_grants, cached_peer_manifest_hash, clear_peer_capabilities_if_unknown,
+    dispatch_kill_resilient,
+};

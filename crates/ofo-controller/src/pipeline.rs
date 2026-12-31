@@ -549,7 +549,7 @@ impl IntentPipeline {
                     trace
                         .notes
                         .push("Approved pending Tier 2 confirmation.".to_owned());
-                    let msg = format!("Confirmed action on {}.", pending.target.display_label());
+                    let msg = "Confirmed action.".to_owned();
                     return Some(PipelineOutput {
                         outcome: PipelineOutcome::ConfirmationDecision {
                             challenge_id: pending.challenge_id,
@@ -566,7 +566,7 @@ impl IntentPipeline {
                     trace
                         .notes
                         .push("Rejected pending Tier 2 confirmation.".to_owned());
-                    let msg = format!("Cancelled action on {}.", pending.target.display_label());
+                    let msg = "Cancelled action.".to_owned();
                     return Some(PipelineOutput {
                         outcome: PipelineOutcome::ConfirmationDecision {
                             challenge_id: pending.challenge_id,
@@ -2097,9 +2097,8 @@ fn finalize_resolved_command(
         format_confirmation(capability, &args, target.display_label())
     } else {
         format!(
-            "Ready to {} on {}.",
-            crate::copy::human_action_noun(capability, &args),
-            target.display_label()
+            "Ready to {}.",
+            crate::copy::human_action_noun(capability, &args)
         )
     };
 

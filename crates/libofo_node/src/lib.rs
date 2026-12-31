@@ -27,7 +27,8 @@ pub use db::{
     Visibility,
 };
 pub use display::{
-    NODE_ID_WORD_COUNT, format_peer_label, node_id_phrase, node_id_words, short_node_id,
+    NODE_ID_WORD_COUNT, mentions_local_target, node_id_phrase, node_id_words, peer_label_or_short,
+    peer_matches_ident, resolve_peer_identities, short_node_id,
 };
 pub use error::NodeError;
 pub use identity::{
@@ -46,8 +47,8 @@ pub use runtime::{
     DefaultPairingHandler, DenyLocalAuth, DiscoveryObserver, DiscoveryStatus, FnLocalAuth,
     FreshLocalAuth, LocalAuthContext, LocalCommandHandler, NodeLock, NodeMode, NodeRuntime,
     NoopDiscoveryObserver, OfoNode, OfoNodeRuntime, OfoNodeRuntimeBuilder, OtpEnrollmentInfo,
-    PairingHandler, PairingSessionInfo, PendingSasInfo, PolkitLocalAuth, RestrictiveLocalAuth,
-    SameUidLocalAuth,
+    PairingHandler, PairingSessionInfo, PeerProbeResult, PendingSasInfo, PolkitLocalAuth,
+    RestrictiveLocalAuth, SameUidLocalAuth, probe_peers,
 };
 pub use settings::NodeSettings;
 pub use transport::{
@@ -60,10 +61,11 @@ pub use transport::{
     MdnsBrowser, NegativeEndpointCache, OFO_MDNS_SERVICE_TYPE, PairingCoordinator, PairingOutcome,
     PersistedTransportConfig, QrPairingPayload, RejectSasApproval, SasApprovalHook,
     TRANSPORT_CONFIG_NAME, TargetTcpListener, TransportError, WarmDiscoveryCache,
-    bind_target_tcp_listener, build_txt_properties, classify_connect_io_error, connect_ik,
-    connect_ik_happy_eyeballs, dispatch_kill_resilient, is_local_or_private_ip,
-    open_session_happy_eyeballs, pair_with_qr, pair_with_short_code,
-    resolve_advertisable_lan_addrs, upgrade_to_noise_framed,
+    bind_target_tcp_listener, build_txt_properties, cache_peer_grants, cached_peer_capabilities,
+    cached_peer_grants, cached_peer_manifest_hash, classify_connect_io_error,
+    clear_peer_capabilities_if_unknown, connect_ik, connect_ik_happy_eyeballs,
+    dispatch_kill_resilient, is_local_or_private_ip, open_session_happy_eyeballs, pair_with_qr,
+    pair_with_short_code, resolve_advertisable_lan_addrs, upgrade_to_noise_framed,
 };
 #[cfg(feature = "voice")]
 pub use voice::{

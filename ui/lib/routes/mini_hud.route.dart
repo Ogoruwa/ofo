@@ -35,7 +35,7 @@ class _MiniHudRouteState extends ConsumerState<MiniHudRoute> {
     if (text.isEmpty || _submitting) return;
     setState(() => _submitting = true);
     try {
-      await ref.read(miniHudMicActiveProvider.notifier).submitText(text);
+      await ref.read(miniHudProvider.notifier).submitText(text);
       _textController.clear();
     } finally {
       if (mounted) {
@@ -45,7 +45,7 @@ class _MiniHudRouteState extends ConsumerState<MiniHudRoute> {
   }
 
   Future<void> _toggleVoice(bool micActive) async {
-    final notifier = ref.read(miniHudMicActiveProvider.notifier);
+    final notifier = ref.read(miniHudProvider.notifier);
     if (micActive) {
       await notifier.stopVoice();
     } else {
@@ -58,9 +58,10 @@ class _MiniHudRouteState extends ConsumerState<MiniHudRoute> {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final status = ref.watch(nodeStatusProvider);
-    final micActive = ref.watch(miniHudMicActiveProvider);
-    final preview = ref.watch(miniHudPreviewProvider);
-    final outcome = ref.watch(miniHudOutcomeProvider);
+    final hud = ref.watch(miniHudProvider);
+    final micActive = hud.micActive;
+    final preview = hud.preview;
+    final outcome = hud.outcome;
 
     return Scaffold(
       backgroundColor: scheme.surfaceContainerLowest,
@@ -121,7 +122,7 @@ class _MiniHudRouteState extends ConsumerState<MiniHudRoute> {
                         foregroundColor: scheme.onError,
                         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                       ),
-                      onPressed: () => ref.read(miniHudMicActiveProvider.notifier).halt(),
+                      onPressed: () => ref.read(miniHudProvider.notifier).halt(),
                       icon: const Icon(Icons.stop_circle_outlined, size: 18),
                       label: const Text("Halt"),
                     ),
@@ -156,7 +157,7 @@ class _MiniHudRouteState extends ConsumerState<MiniHudRoute> {
                             tooltip: "Cancel voice",
                             icon: const Icon(Icons.close),
                             onPressed: () =>
-                                ref.read(miniHudMicActiveProvider.notifier).cancelVoice(),
+                                ref.read(miniHudProvider.notifier).cancelVoice(),
                           ),
                         ],
                       ],
@@ -233,7 +234,7 @@ class _MiniHudRouteState extends ConsumerState<MiniHudRoute> {
                           IconButton(
                             tooltip: "Dismiss preview",
                             icon: const Icon(Icons.close, size: 16),
-                            onPressed: () => ref.read(miniHudPreviewProvider.notifier).dismiss(),
+                            onPressed: () => ref.read(miniHudProvider.notifier).dismissPreview(),
                           ),
                         ],
                       ),
@@ -257,7 +258,7 @@ class _MiniHudRouteState extends ConsumerState<MiniHudRoute> {
                           IconButton(
                             tooltip: "Dismiss status",
                             icon: const Icon(Icons.close, size: 16),
-                            onPressed: () => ref.read(miniHudOutcomeProvider.notifier).clear(),
+                            onPressed: () => ref.read(miniHudProvider.notifier).clearOutcome(),
                           ),
                         ],
                       ),

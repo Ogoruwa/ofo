@@ -25,10 +25,13 @@ abstract class OfoRustLibApiImplPlatform extends BaseApiImpl<OfoRustLibWire> {
   AnyhowException dco_decode_AnyhowException(raw);
 
   @protected
-  RustStreamSink<VoicePreviewDto> dco_decode_StreamSink_voice_preview_dto_Sse(raw);
+  RustStreamSink<VoicePreviewDto> dco_decode_StreamSink_voice_preview_dto_Sse(
+    raw,
+  );
 
   @protected
-  RustStreamSink<VoicePublicEventDto> dco_decode_StreamSink_voice_public_event_dto_Sse(raw);
+  RustStreamSink<VoicePublicEventDto>
+  dco_decode_StreamSink_voice_public_event_dto_Sse(raw);
 
   @protected
   String dco_decode_String(raw);
@@ -180,7 +183,8 @@ abstract class OfoRustLibApiImplPlatform extends BaseApiImpl<OfoRustLibWire> {
   );
 
   @protected
-  RustStreamSink<VoicePublicEventDto> sse_decode_StreamSink_voice_public_event_dto_Sse(
+  RustStreamSink<VoicePublicEventDto>
+  sse_decode_StreamSink_voice_public_event_dto_Sse(
     SseDeserializer deserializer,
   );
 
@@ -194,7 +198,9 @@ abstract class OfoRustLibApiImplPlatform extends BaseApiImpl<OfoRustLibWire> {
   AuditExportDto sse_decode_audit_export_dto(SseDeserializer deserializer);
 
   @protected
-  AuditIntegrityDto sse_decode_audit_integrity_dto(SseDeserializer deserializer);
+  AuditIntegrityDto sse_decode_audit_integrity_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   AuditPageDto sse_decode_audit_page_dto(SseDeserializer deserializer);
@@ -221,7 +227,9 @@ abstract class OfoRustLibApiImplPlatform extends BaseApiImpl<OfoRustLibWire> {
   CapabilityDto sse_decode_capability_dto(SseDeserializer deserializer);
 
   @protected
-  CommandOutcomeDto sse_decode_command_outcome_dto(SseDeserializer deserializer);
+  CommandOutcomeDto sse_decode_command_outcome_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   double sse_decode_f_32(SseDeserializer deserializer);
@@ -233,19 +241,27 @@ abstract class OfoRustLibApiImplPlatform extends BaseApiImpl<OfoRustLibWire> {
   List<String> sse_decode_list_String(SseDeserializer deserializer);
 
   @protected
-  List<AuditEntryDto> sse_decode_list_audit_entry_dto(SseDeserializer deserializer);
+  List<AuditEntryDto> sse_decode_list_audit_entry_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
-  List<CapabilityDto> sse_decode_list_capability_dto(SseDeserializer deserializer);
+  List<CapabilityDto> sse_decode_list_capability_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
-  List<GrantEntryDto> sse_decode_list_grant_entry_dto(SseDeserializer deserializer);
+  List<GrantEntryDto> sse_decode_list_grant_entry_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<PeerDto> sse_decode_list_peer_dto(SseDeserializer deserializer);
 
   @protected
-  List<PeerProbeResultDto> sse_decode_list_peer_probe_result_dto(SseDeserializer deserializer);
+  List<PeerProbeResultDto> sse_decode_list_peer_probe_result_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<int> sse_decode_list_prim_u_8_loose(SseDeserializer deserializer);
@@ -260,7 +276,9 @@ abstract class OfoRustLibApiImplPlatform extends BaseApiImpl<OfoRustLibWire> {
   List<SettingDto> sse_decode_list_setting_dto(SseDeserializer deserializer);
 
   @protected
-  LocalAuthStatusDto sse_decode_local_auth_status_dto(SseDeserializer deserializer);
+  LocalAuthStatusDto sse_decode_local_auth_status_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   NodeStatusDto sse_decode_node_status_dto(SseDeserializer deserializer);
@@ -296,7 +314,9 @@ abstract class OfoRustLibApiImplPlatform extends BaseApiImpl<OfoRustLibWire> {
   PeerDto sse_decode_peer_dto(SseDeserializer deserializer);
 
   @protected
-  PeerProbeResultDto sse_decode_peer_probe_result_dto(SseDeserializer deserializer);
+  PeerProbeResultDto sse_decode_peer_probe_result_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   ProfileDto sse_decode_profile_dto(SseDeserializer deserializer);
@@ -320,7 +340,9 @@ abstract class OfoRustLibApiImplPlatform extends BaseApiImpl<OfoRustLibWire> {
   VoicePreviewDto sse_decode_voice_preview_dto(SseDeserializer deserializer);
 
   @protected
-  VoicePublicEventDto sse_decode_voice_public_event_dto(SseDeserializer deserializer);
+  VoicePublicEventDto sse_decode_voice_public_event_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   VoiceSessionDto sse_decode_voice_session_dto(SseDeserializer deserializer);
@@ -329,7 +351,10 @@ abstract class OfoRustLibApiImplPlatform extends BaseApiImpl<OfoRustLibWire> {
   int sse_decode_i_32(SseDeserializer deserializer);
 
   @protected
-  void sse_encode_AnyhowException(AnyhowException self, SseSerializer serializer);
+  void sse_encode_AnyhowException(
+    AnyhowException self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_StreamSink_voice_preview_dto_Sse(
@@ -350,10 +375,16 @@ abstract class OfoRustLibApiImplPlatform extends BaseApiImpl<OfoRustLibWire> {
   void sse_encode_audit_entry_dto(AuditEntryDto self, SseSerializer serializer);
 
   @protected
-  void sse_encode_audit_export_dto(AuditExportDto self, SseSerializer serializer);
+  void sse_encode_audit_export_dto(
+    AuditExportDto self,
+    SseSerializer serializer,
+  );
 
   @protected
-  void sse_encode_audit_integrity_dto(AuditIntegrityDto self, SseSerializer serializer);
+  void sse_encode_audit_integrity_dto(
+    AuditIntegrityDto self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_audit_page_dto(AuditPageDto self, SseSerializer serializer);
@@ -380,7 +411,10 @@ abstract class OfoRustLibApiImplPlatform extends BaseApiImpl<OfoRustLibWire> {
   void sse_encode_capability_dto(CapabilityDto self, SseSerializer serializer);
 
   @protected
-  void sse_encode_command_outcome_dto(CommandOutcomeDto self, SseSerializer serializer);
+  void sse_encode_command_outcome_dto(
+    CommandOutcomeDto self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_f_32(double self, SseSerializer serializer);
@@ -392,13 +426,22 @@ abstract class OfoRustLibApiImplPlatform extends BaseApiImpl<OfoRustLibWire> {
   void sse_encode_list_String(List<String> self, SseSerializer serializer);
 
   @protected
-  void sse_encode_list_audit_entry_dto(List<AuditEntryDto> self, SseSerializer serializer);
+  void sse_encode_list_audit_entry_dto(
+    List<AuditEntryDto> self,
+    SseSerializer serializer,
+  );
 
   @protected
-  void sse_encode_list_capability_dto(List<CapabilityDto> self, SseSerializer serializer);
+  void sse_encode_list_capability_dto(
+    List<CapabilityDto> self,
+    SseSerializer serializer,
+  );
 
   @protected
-  void sse_encode_list_grant_entry_dto(List<GrantEntryDto> self, SseSerializer serializer);
+  void sse_encode_list_grant_entry_dto(
+    List<GrantEntryDto> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_list_peer_dto(List<PeerDto> self, SseSerializer serializer);
@@ -413,16 +456,28 @@ abstract class OfoRustLibApiImplPlatform extends BaseApiImpl<OfoRustLibWire> {
   void sse_encode_list_prim_u_8_loose(List<int> self, SseSerializer serializer);
 
   @protected
-  void sse_encode_list_prim_u_8_strict(Uint8List self, SseSerializer serializer);
+  void sse_encode_list_prim_u_8_strict(
+    Uint8List self,
+    SseSerializer serializer,
+  );
 
   @protected
-  void sse_encode_list_profile_dto(List<ProfileDto> self, SseSerializer serializer);
+  void sse_encode_list_profile_dto(
+    List<ProfileDto> self,
+    SseSerializer serializer,
+  );
 
   @protected
-  void sse_encode_list_setting_dto(List<SettingDto> self, SseSerializer serializer);
+  void sse_encode_list_setting_dto(
+    List<SettingDto> self,
+    SseSerializer serializer,
+  );
 
   @protected
-  void sse_encode_local_auth_status_dto(LocalAuthStatusDto self, SseSerializer serializer);
+  void sse_encode_local_auth_status_dto(
+    LocalAuthStatusDto self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_node_status_dto(NodeStatusDto self, SseSerializer serializer);
@@ -446,19 +501,31 @@ abstract class OfoRustLibApiImplPlatform extends BaseApiImpl<OfoRustLibWire> {
   void sse_encode_opt_box_autoadd_u_8(int? self, SseSerializer serializer);
 
   @protected
-  void sse_encode_otp_enrollment_dto(OtpEnrollmentDto self, SseSerializer serializer);
+  void sse_encode_otp_enrollment_dto(
+    OtpEnrollmentDto self,
+    SseSerializer serializer,
+  );
 
   @protected
-  void sse_encode_pairing_start_dto(PairingStartDto self, SseSerializer serializer);
+  void sse_encode_pairing_start_dto(
+    PairingStartDto self,
+    SseSerializer serializer,
+  );
 
   @protected
-  void sse_encode_pairing_status_dto(PairingStatusDto self, SseSerializer serializer);
+  void sse_encode_pairing_status_dto(
+    PairingStatusDto self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_peer_dto(PeerDto self, SseSerializer serializer);
 
   @protected
-  void sse_encode_peer_probe_result_dto(PeerProbeResultDto self, SseSerializer serializer);
+  void sse_encode_peer_probe_result_dto(
+    PeerProbeResultDto self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_profile_dto(ProfileDto self, SseSerializer serializer);
@@ -479,13 +546,22 @@ abstract class OfoRustLibApiImplPlatform extends BaseApiImpl<OfoRustLibWire> {
   void sse_encode_unit(void self, SseSerializer serializer);
 
   @protected
-  void sse_encode_voice_preview_dto(VoicePreviewDto self, SseSerializer serializer);
+  void sse_encode_voice_preview_dto(
+    VoicePreviewDto self,
+    SseSerializer serializer,
+  );
 
   @protected
-  void sse_encode_voice_public_event_dto(VoicePublicEventDto self, SseSerializer serializer);
+  void sse_encode_voice_public_event_dto(
+    VoicePublicEventDto self,
+    SseSerializer serializer,
+  );
 
   @protected
-  void sse_encode_voice_session_dto(VoiceSessionDto self, SseSerializer serializer);
+  void sse_encode_voice_session_dto(
+    VoiceSessionDto self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_i_32(int self, SseSerializer serializer);
@@ -498,8 +574,10 @@ class OfoRustLibWire implements BaseWire {
       OfoRustLibWire(lib.ffiDynamicLibrary);
 
   /// Holds the symbol lookup function.
-  final ffi.Pointer<T> Function<T extends ffi.NativeType>(String symbolName) _lookup;
+  final ffi.Pointer<T> Function<T extends ffi.NativeType>(String symbolName)
+  _lookup;
 
   /// The symbols are looked up in [dynamicLibrary].
-  OfoRustLibWire(ffi.DynamicLibrary dynamicLibrary) : _lookup = dynamicLibrary.lookup;
+  OfoRustLibWire(ffi.DynamicLibrary dynamicLibrary)
+    : _lookup = dynamicLibrary.lookup;
 }

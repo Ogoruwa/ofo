@@ -11,29 +11,41 @@ import "package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart";
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 /// Starts the embedded Node (`mode` is `controller`, `target`, or `dual`).
-Future<NodeStatusDto> startNode({required String dataDir, required String mode}) =>
-    OfoRustLib.instance.api.crateApiStartNode(dataDir: dataDir, mode: mode);
+Future<NodeStatusDto> startNode({
+  required String dataDir,
+  required String mode,
+}) => OfoRustLib.instance.api.crateApiStartNode(dataDir: dataDir, mode: mode);
 
 /// Stops the embedded Node, releasing microphone capture, Pairing Mode, and the data-dir lock.
 Future<void> stopNode() => OfoRustLib.instance.api.crateApiStopNode();
 
 /// Returns the current Node status including short node id and 4-word African `node_id_phrase`.
-Future<NodeStatusDto> getNodeStatus() => OfoRustLib.instance.api.crateApiGetNodeStatus();
+Future<NodeStatusDto> getNodeStatus() =>
+    OfoRustLib.instance.api.crateApiGetNodeStatus();
 
 /// Configures the verified local voice model pack (enables microphone capture + sherpa STT).
-Future<String> configureVoiceModels({required String modelsRoot}) =>
-    OfoRustLib.instance.api.crateApiConfigureVoiceModels(modelsRoot: modelsRoot);
+Future<String> configureVoiceModels({required String modelsRoot}) => OfoRustLib
+    .instance
+    .api
+    .crateApiConfigureVoiceModels(modelsRoot: modelsRoot);
 
 /// Evaluates text through `ofo_controller::IntentPipeline` and dispatches via the target path.
-Future<CommandOutcomeDto> submitCommandText({required String surfaceId, required String text}) =>
-    OfoRustLib.instance.api.crateApiSubmitCommandText(surfaceId: surfaceId, text: text);
+Future<CommandOutcomeDto> submitCommandText({
+  required String surfaceId,
+  required String text,
+}) => OfoRustLib.instance.api.crateApiSubmitCommandText(
+  surfaceId: surfaceId,
+  text: text,
+);
 
 /// Confirms or rejects a pending confirmation using a physical tap/text channel.
 Future<CommandOutcomeDto> replyConfirmation({
   required String challengeId,
   required bool approved,
-}) =>
-    OfoRustLib.instance.api.crateApiReplyConfirmation(challengeId: challengeId, approved: approved);
+}) => OfoRustLib.instance.api.crateApiReplyConfirmation(
+  challengeId: challengeId,
+  approved: approved,
+);
 
 /// Replies to a pending confirmation using voice; rejects hands-free voice on wake-word or
 /// when no speaker voice is enrolled (push-to-talk remains allowed).
@@ -50,8 +62,13 @@ Future<CommandOutcomeDto> replyConfirmationVoice({
 );
 
 /// Verifies a Tier 3 Standard authenticator code and immediately wipes Ofo-owned copies.
-Future<CommandOutcomeDto> submitOtp({required String challengeId, required List<int> codeBytes}) =>
-    OfoRustLib.instance.api.crateApiSubmitOtp(challengeId: challengeId, codeBytes: codeBytes);
+Future<CommandOutcomeDto> submitOtp({
+  required String challengeId,
+  required List<int> codeBytes,
+}) => OfoRustLib.instance.api.crateApiSubmitOtp(
+  challengeId: challengeId,
+  codeBytes: codeBytes,
+);
 
 /// Cancels an active request (hex request id) or all pending work when empty.
 Future<CommandOutcomeDto> cancelActive({required String requestId}) =>
@@ -69,9 +86,11 @@ Future<NodeStatusDto> setLocalKill({required bool killed}) =>
 Future<VoiceSessionDto> voiceStart({required String surfaceId}) =>
     OfoRustLib.instance.api.crateApiVoiceStart(surfaceId: surfaceId);
 
-Future<VoiceSessionDto> voiceStop() => OfoRustLib.instance.api.crateApiVoiceStop();
+Future<VoiceSessionDto> voiceStop() =>
+    OfoRustLib.instance.api.crateApiVoiceStop();
 
-Future<VoiceSessionDto> voiceCancel() => OfoRustLib.instance.api.crateApiVoiceCancel();
+Future<VoiceSessionDto> voiceCancel() =>
+    OfoRustLib.instance.api.crateApiVoiceCancel();
 
 /// Warm "Pause Listening": blocks new captures while keeping models in RAM. Never cancels an
 /// active capture. Returns the resulting `paused` state.
@@ -80,8 +99,13 @@ Future<bool> voiceSetPaused({required bool paused}) =>
 
 /// Starts or stops the opt-in background wake-word (KWS) listener.
 /// Returns the resulting `enabled` state.
-Future<bool> voiceSetWakeWord({required bool enabled, required String wakePhrase}) =>
-    OfoRustLib.instance.api.crateApiVoiceSetWakeWord(enabled: enabled, wakePhrase: wakePhrase);
+Future<bool> voiceSetWakeWord({
+  required bool enabled,
+  required String wakePhrase,
+}) => OfoRustLib.instance.api.crateApiVoiceSetWakeWord(
+  enabled: enabled,
+  wakePhrase: wakePhrase,
+);
 
 /// Public voice lifecycle stream (zero audio, zero transcripts).
 Stream<VoicePublicEventDto> voiceSubscribePublic() =>
@@ -92,16 +116,23 @@ Stream<VoicePreviewDto> voiceSubscribePreview({required String surfaceId}) =>
     OfoRustLib.instance.api.crateApiVoiceSubscribePreview(surfaceId: surfaceId);
 
 /// Drops the ephemeral preview subscription for `surface_id` immediately.
-Future<void> voiceUnsubscribePreview({required String surfaceId}) =>
-    OfoRustLib.instance.api.crateApiVoiceUnsubscribePreview(surfaceId: surfaceId);
+Future<void> voiceUnsubscribePreview({required String surfaceId}) => OfoRustLib
+    .instance
+    .api
+    .crateApiVoiceUnsubscribePreview(surfaceId: surfaceId);
 
-Future<List<ProfileDto>> listProfiles() => OfoRustLib.instance.api.crateApiListProfiles();
+Future<List<ProfileDto>> listProfiles() =>
+    OfoRustLib.instance.api.crateApiListProfiles();
 
 Future<ProfileDto> upsertProfile({
   required String id,
   required String name,
   required String role,
-}) => OfoRustLib.instance.api.crateApiUpsertProfile(id: id, name: name, role: role);
+}) => OfoRustLib.instance.api.crateApiUpsertProfile(
+  id: id,
+  name: name,
+  role: role,
+);
 
 Future<ProfileDto> selectProfile({required String id}) =>
     OfoRustLib.instance.api.crateApiSelectProfile(id: id);
@@ -109,7 +140,8 @@ Future<ProfileDto> selectProfile({required String id}) =>
 Future<List<ProfileDto>> deleteProfile({required String id}) =>
     OfoRustLib.instance.api.crateApiDeleteProfile(id: id);
 
-Future<List<PeerDto>> listPeers() => OfoRustLib.instance.api.crateApiListPeers();
+Future<List<PeerDto>> listPeers() =>
+    OfoRustLib.instance.api.crateApiListPeers();
 
 /// Starts pairing. With empty `addr`/`qrPayload` (target/dual role), opens a 90 s single-flight
 /// Pairing Mode. With `addr` or `qrPayload` (controller/dual role), initiates Controller pairing.
@@ -125,31 +157,40 @@ Future<PairingStartDto> pairStart({
   qrPayload: qrPayload,
 );
 
-Future<PairingStatusDto> pairStatus() => OfoRustLib.instance.api.crateApiPairStatus();
+Future<PairingStatusDto> pairStatus() =>
+    OfoRustLib.instance.api.crateApiPairStatus();
 
 Future<PairingStatusDto> pairConfirm({required bool accepted}) =>
     OfoRustLib.instance.api.crateApiPairConfirm(accepted: accepted);
 
-Future<PairingStatusDto> pairCancel() => OfoRustLib.instance.api.crateApiPairCancel();
+Future<PairingStatusDto> pairCancel() =>
+    OfoRustLib.instance.api.crateApiPairCancel();
 
-Future<List<PeerProbeResultDto>> probePeers() => OfoRustLib.instance.api.crateApiProbePeers();
+Future<List<PeerProbeResultDto>> probePeers() =>
+    OfoRustLib.instance.api.crateApiProbePeers();
 
 Future<List<PeerDto>> revokePeer({required String nodeId}) =>
     OfoRustLib.instance.api.crateApiRevokePeer(nodeId: nodeId);
 
-Future<List<PeerDto>> renamePeer({required String nodeId, required String name}) =>
-    OfoRustLib.instance.api.crateApiRenamePeer(nodeId: nodeId, name: name);
+Future<List<PeerDto>> renamePeer({
+  required String nodeId,
+  required String name,
+}) => OfoRustLib.instance.api.crateApiRenamePeer(nodeId: nodeId, name: name);
 
 Future<NodeStatusDto> setActiveTarget({required String nodeId}) =>
     OfoRustLib.instance.api.crateApiSetActiveTarget(nodeId: nodeId);
 
-Future<List<SettingDto>> getSettings() => OfoRustLib.instance.api.crateApiGetSettings();
+Future<List<SettingDto>> getSettings() =>
+    OfoRustLib.instance.api.crateApiGetSettings();
 
-Future<List<SettingDto>> setSetting({required String name, required int value}) =>
-    OfoRustLib.instance.api.crateApiSetSetting(name: name, value: value);
+Future<List<SettingDto>> setSetting({
+  required String name,
+  required int value,
+}) => OfoRustLib.instance.api.crateApiSetSetting(name: name, value: value);
 
 /// Reads the current discovery visibility (`discoverable` or `hidden`).
-Future<String> getVisibility() => OfoRustLib.instance.api.crateApiGetVisibility();
+Future<String> getVisibility() =>
+    OfoRustLib.instance.api.crateApiGetVisibility();
 
 Future<NodeStatusDto> setVisibility({required String visibility}) =>
     OfoRustLib.instance.api.crateApiSetVisibility(visibility: visibility);
@@ -162,7 +203,8 @@ Future<List<GrantEntryDto>> queryPeerGrants({required String nodeId}) =>
 Future<List<CapabilityDto>> listCapabilities() =>
     OfoRustLib.instance.api.crateApiListCapabilities();
 
-Future<List<GrantEntryDto>> listGrants() => OfoRustLib.instance.api.crateApiListGrants();
+Future<List<GrantEntryDto>> listGrants() =>
+    OfoRustLib.instance.api.crateApiListGrants();
 
 Future<GrantEntryDto> setGrant({
   required String controllerId,
@@ -178,14 +220,18 @@ Future<GrantEntryDto> setGrant({
 
 /// Enrolls a Tier 3 Standard authenticator secret (never Tier 4 Elevated).
 Future<OtpEnrollmentDto> enrollOtp({required String controllerNodeId}) =>
-    OfoRustLib.instance.api.crateApiEnrollOtp(controllerNodeId: controllerNodeId);
+    OfoRustLib.instance.api.crateApiEnrollOtp(
+      controllerNodeId: controllerNodeId,
+    );
 
 Future<AuditPageDto> listAudit({required BigInt cursor, required int limit}) =>
     OfoRustLib.instance.api.crateApiListAudit(cursor: cursor, limit: limit);
 
-Future<AuditIntegrityDto> verifyAuditChain() => OfoRustLib.instance.api.crateApiVerifyAuditChain();
+Future<AuditIntegrityDto> verifyAuditChain() =>
+    OfoRustLib.instance.api.crateApiVerifyAuditChain();
 
-Future<AuditExportDto> exportAuditLog() => OfoRustLib.instance.api.crateApiExportAuditLog();
+Future<AuditExportDto> exportAuditLog() =>
+    OfoRustLib.instance.api.crateApiExportAuditLog();
 
 /// Archives a failed `audit.db` (never deletes evidence), starts a fresh signed hash chain,
 /// and records `audit.chain_rotated`. Requires fresh local authentication.
@@ -194,9 +240,11 @@ Future<String> rotateAuditAfterFailure() =>
 
 /// Starts native OS unlock by rotating and returning a one-time challenge (lowercase hex)
 /// for Android Keystore `BiometricPrompt.CryptoObject` / iOS Keychain `LAContext` wrapping.
-Future<String> localAuthBegin() => OfoRustLib.instance.api.crateApiLocalAuthBegin();
+Future<String> localAuthBegin() =>
+    OfoRustLib.instance.api.crateApiLocalAuthBegin();
 
-Future<LocalAuthStatusDto> localAuthStatus() => OfoRustLib.instance.api.crateApiLocalAuthStatus();
+Future<LocalAuthStatusDto> localAuthStatus() =>
+    OfoRustLib.instance.api.crateApiLocalAuthStatus();
 
 Future<void> localAuthLock() => OfoRustLib.instance.api.crateApiLocalAuthLock();
 
@@ -553,7 +601,8 @@ class LocalAuthStatusDto {
   });
 
   @override
-  int get hashCode => unlocked.hashCode ^ remainingMs.hashCode ^ windowMs.hashCode;
+  int get hashCode =>
+      unlocked.hashCode ^ remainingMs.hashCode ^ windowMs.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -908,7 +957,8 @@ class PeerProbeResultDto {
   });
 
   @override
-  int get hashCode => nodeId.hashCode ^ reachable.hashCode ^ lastSeenUnixMs.hashCode;
+  int get hashCode =>
+      nodeId.hashCode ^ reachable.hashCode ^ lastSeenUnixMs.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -937,7 +987,11 @@ class ProfileDto {
 
   @override
   int get hashCode =>
-      id.hashCode ^ name.hashCode ^ role.hashCode ^ createdAtUnixMs.hashCode ^ active.hashCode;
+      id.hashCode ^
+      name.hashCode ^
+      role.hashCode ^
+      createdAtUnixMs.hashCode ^
+      active.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -969,7 +1023,11 @@ class SettingDto {
 
   @override
   int get hashCode =>
-      name.hashCode ^ value.hashCode ^ min.hashCode ^ max.hashCode ^ defaultValue.hashCode;
+      name.hashCode ^
+      value.hashCode ^
+      min.hashCode ^
+      max.hashCode ^
+      defaultValue.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1093,7 +1151,8 @@ class VoiceSessionDto {
   });
 
   @override
-  int get hashCode => surfaceId.hashCode ^ micActive.hashCode ^ processing.hashCode;
+  int get hashCode =>
+      surfaceId.hashCode ^ micActive.hashCode ^ processing.hashCode;
 
   @override
   bool operator ==(Object other) =>

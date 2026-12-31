@@ -136,3 +136,53 @@ final nodeStartupProvider = FutureProvider<void>((ref) async {
     }
   }
 });
+
+/// Shared across route lifetimes so leaving Node Settings while an async save (e.g. KWS start)
+/// is running preserves the in-flight guard and final status/error message on re-entry.
+class NodeSettingsSaveState {
+  final bool saving;
+  final NodeMode? pendingMode;
+  final String? statusMessage;
+  final bool isError;
+
+  const NodeSettingsSaveState({
+    this.saving = false,
+    this.pendingMode,
+    this.statusMessage,
+    this.isError = false,
+  });
+}
+
+class NodeSettingsSaveNotifier extends Notifier<NodeSettingsSaveState> {
+  @override
+  NodeSettingsSaveState build() => const NodeSettingsSaveState();
+
+  void clearStatus() {
+    state = NodeSettingsSaveState(saving: state.saving, pendingMode: state.pendingMode);
+  }
+
+  Future<void> run(
+    Future<String?> Function() action, {
+    required String successMessage,
+    NodeMode? pendingMode,
+  }) async {
+    if (state.saving) return;
+    state = NodeSettingsSaveState(saving: true, pendingMode: pendingMode);
+    try {
+      final overrideMessage = await action();
+      state = NodeSettingsSaveState(
+        saving: false,
+        statusMessage: overrideMessage ?? successMessage,
+        isError: false,
+      );
+    } catch (err, stack) {
+      AppLogger.error("node_settings.save", err, stack);
+      state = NodeSettingsSaveState(saving: false, statusMessage: err.toString(), isError: true);
+    }
+  }
+}
+
+final nodeSettingsSaveProvider =
+    NotifierProvider<NodeSettingsSaveNotifier, NodeSettingsSaveState>(
+      NodeSettingsSaveNotifier.new,
+    );

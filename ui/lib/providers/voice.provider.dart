@@ -6,6 +6,7 @@ import "package:ofo_ozi/generated/bridge/api.dart";
 import "package:ofo_ozi/platform/android_overlay.dart";
 import "package:ofo_ozi/providers/bridge.provider.dart";
 import "package:ofo_ozi/utilities/app_logger.dart";
+import "package:ofo_ozi/widgets/command_receipt.widget.dart";
 
 const String homeSurfaceId = "home";
 
@@ -47,22 +48,27 @@ class VoiceIssue {
   const VoiceIssue({required this.kind, required this.message, this.offerTypeInstead = false});
 }
 
-class VoiceIssueNotifier extends Notifier<VoiceIssue?> {
-  @override
-  VoiceIssue? build() => null;
+/// Combined state for the home voice dock: capture lifecycle, recoverable issue, and warm standby.
+class VoiceState {
+  final VoiceCaptureState capture;
+  final VoiceIssue? issue;
+  final bool paused;
 
-  void set(VoiceIssue? issue) {
-    state = issue;
-  }
+  const VoiceState({this.capture = VoiceCaptureState.idle, this.issue, this.paused = false});
 
-  void clear() {
-    state = null;
+  VoiceState copyWith({
+    VoiceCaptureState? capture,
+    VoiceIssue? issue,
+    bool clearIssue = false,
+    bool? paused,
+  }) {
+    return VoiceState(
+      capture: capture ?? this.capture,
+      issue: clearIssue ? null : (issue ?? this.issue),
+      paused: paused ?? this.paused,
+    );
   }
 }
-
-final voiceIssueProvider = NotifierProvider<VoiceIssueNotifier, VoiceIssue?>(
-  VoiceIssueNotifier.new,
-);
 
 /// Single shared stream of public voice events so capture state and warm standby stay in sync
 /// without opening duplicate bridge subscriptions.
@@ -70,65 +76,80 @@ final voicePublicEventsProvider = StreamProvider<VoicePublicEventDto>((ref) {
   return ref.watch(ofoBridgeProvider).voiceSubscribePublic();
 });
 
-class VoiceStateNotifier extends Notifier<VoiceCaptureState> {
+class VoiceStateNotifier extends Notifier<VoiceState> {
   @override
-  VoiceCaptureState build() {
+  VoiceState build() {
     ref.listen<AsyncValue<VoicePublicEventDto>>(voicePublicEventsProvider, (_, next) {
-      if (next.hasError && state.isActive) {
-        state = VoiceCaptureState.idle;
+      if (next.hasError && state.capture.isActive) {
+        state = state.copyWith(capture: VoiceCaptureState.idle);
         return;
       }
       final event = next.value;
       if (event != null) _handleEvent(event);
     });
-    return VoiceCaptureState.idle;
+    return const VoiceState();
   }
 
   void _handleEvent(VoicePublicEventDto event) {
-    if (event.kind == "standby") return;
     switch (event.kind) {
+      case "standby":
+        state = state.copyWith(paused: event.active ?? false);
       case "mic_active":
         if (event.active == true) {
-          ref.read(voiceIssueProvider.notifier).clear();
-          state = VoiceCaptureState.micActive;
-        } else if (state.isListening) {
-          state = VoiceCaptureState.listeningEnded;
+          state = state.copyWith(capture: VoiceCaptureState.micActive, clearIssue: true);
+        } else if (state.capture.isListening) {
+          state = state.copyWith(capture: VoiceCaptureState.listeningEnded);
         }
       case "wake_detected":
       case "listening_started":
-        ref.read(voiceIssueProvider.notifier).clear();
-        state = VoiceCaptureState.listening;
+        state = state.copyWith(capture: VoiceCaptureState.listening, clearIssue: true);
       case "listening_ended":
-        ref.read(voiceIssueProvider.notifier).clear();
-        state = VoiceCaptureState.listeningEnded;
+        state = state.copyWith(capture: VoiceCaptureState.listeningEnded, clearIssue: true);
       case "parsed":
-        state = VoiceCaptureState.parsed;
+        state = state.copyWith(capture: VoiceCaptureState.parsed);
       case "dispatched":
-        state = VoiceCaptureState.dispatched;
+        state = state.copyWith(capture: VoiceCaptureState.dispatched);
       case "completed":
-        state = VoiceCaptureState.completed;
+        state = state.copyWith(capture: VoiceCaptureState.completed);
+      case "timed_out":
+        state = state.copyWith(
+          capture: VoiceCaptureState.idle,
+          issue: const VoiceIssue(
+            kind: VoiceIssueKind.generic,
+            message: "Listening timed out after 30 seconds. Tap to try again.",
+          ),
+        );
       case "cancelled":
-        ref.read(voiceIssueProvider.notifier).clear();
-        state = VoiceCaptureState.idle;
+        state = state.copyWith(capture: VoiceCaptureState.idle, clearIssue: true);
       case "error":
-        state = VoiceCaptureState.error;
+        state = state.copyWith(capture: VoiceCaptureState.error);
     }
   }
 
   void set(VoiceCaptureState next) {
-    state = next;
+    state = state.copyWith(capture: next);
+  }
+
+  void setIssue(VoiceIssue? issue) {
+    state = state.copyWith(issue: issue, clearIssue: issue == null);
   }
 
   void clear() {
-    ref.read(voiceIssueProvider.notifier).clear();
-    state = VoiceCaptureState.idle;
+    state = state.copyWith(capture: VoiceCaptureState.idle, clearIssue: true);
+  }
+
+  /// Pauses or resumes warm standby (`StandbyState::PausedWarm` in Rust).
+  Future<void> setPaused(bool paused) async {
+    final next = await ref.read(ofoBridgeProvider).voiceSetPaused(paused: paused);
+    if (!ref.mounted) return;
+    state = state.copyWith(paused: next);
   }
 
   bool get _canStart =>
-      state == VoiceCaptureState.idle ||
-      state == VoiceCaptureState.completed ||
-      state == VoiceCaptureState.error ||
-      state == VoiceCaptureState.unavailable;
+      state.capture == VoiceCaptureState.idle ||
+      state.capture == VoiceCaptureState.completed ||
+      state.capture == VoiceCaptureState.error ||
+      state.capture == VoiceCaptureState.unavailable;
 
   bool _starting = false;
   bool _pendingStop = false;
@@ -140,7 +161,7 @@ class VoiceStateNotifier extends Notifier<VoiceCaptureState> {
     }
     if (_canStart) {
       await _start();
-    } else if (state.isListening) {
+    } else if (state.capture.isListening) {
       await _stop();
     } else {
       await cancel();
@@ -159,7 +180,7 @@ class VoiceStateNotifier extends Notifier<VoiceCaptureState> {
       _pendingStop = true;
       return;
     }
-    if (state.isListening) {
+    if (state.capture.isListening) {
       await _stop();
     }
   }
@@ -167,9 +188,8 @@ class VoiceStateNotifier extends Notifier<VoiceCaptureState> {
   Future<void> _start() async {
     _starting = true;
     _pendingStop = false;
-    ref.read(voiceIssueProvider.notifier).clear();
     ref.read(voicePreviewProvider.notifier).dismiss();
-    state = VoiceCaptureState.micActive;
+    state = state.copyWith(capture: VoiceCaptureState.micActive, clearIssue: true);
     try {
       final micGranted = await AndroidOverlay.ensureMicPermission();
       if (!micGranted) {
@@ -177,8 +197,8 @@ class VoiceStateNotifier extends Notifier<VoiceCaptureState> {
       }
       await ref.read(ofoBridgeProvider).voiceStart(surfaceId: homeSurfaceId);
       if (!ref.mounted) return;
-      if (state == VoiceCaptureState.micActive) {
-        state = VoiceCaptureState.listening;
+      if (state.capture == VoiceCaptureState.micActive) {
+        state = state.copyWith(capture: VoiceCaptureState.listening);
       }
     } catch (error, stack) {
       AppLogger.error("voice.start", error, stack);
@@ -188,19 +208,19 @@ class VoiceStateNotifier extends Notifier<VoiceCaptureState> {
     } finally {
       _starting = false;
     }
-    if (_pendingStop && ref.mounted && state.isListening) {
+    if (_pendingStop && ref.mounted && state.capture.isListening) {
       _pendingStop = false;
       await _stop();
     }
   }
 
   Future<void> _stop() async {
-    state = VoiceCaptureState.listeningEnded;
+    state = state.copyWith(capture: VoiceCaptureState.listeningEnded);
     try {
       final session = await ref.read(ofoBridgeProvider).voiceStop();
       if (!ref.mounted) return;
-      if (!session.processing && state.isProcessing) {
-        state = VoiceCaptureState.idle;
+      if (!session.processing && state.capture.isProcessing) {
+        state = state.copyWith(capture: VoiceCaptureState.idle);
       }
     } catch (error, stack) {
       AppLogger.error("voice.stop", error, stack);
@@ -211,11 +231,11 @@ class VoiceStateNotifier extends Notifier<VoiceCaptureState> {
 
   Future<void> cancel() async {
     _pendingStop = false;
-    state = VoiceCaptureState.idle;
+    state = state.copyWith(capture: VoiceCaptureState.idle);
     try {
       await ref.read(ofoBridgeProvider).voiceCancel();
       if (!ref.mounted) return;
-      ref.read(voiceIssueProvider.notifier).clear();
+      state = state.copyWith(clearIssue: true);
     } catch (error, stack) {
       AppLogger.error("voice.cancel", error, stack);
       if (!ref.mounted) return;
@@ -229,8 +249,17 @@ class VoiceStateNotifier extends Notifier<VoiceCaptureState> {
     // Auto-stop or cancel already ended the capture — reset cleanly instead of
     // falsely matching "microphone"/"capture" and showing a permission error.
     if (lower.contains("no active microphone capture") || lower.contains("no active capture")) {
-      ref.read(voiceIssueProvider.notifier).clear();
-      state = VoiceCaptureState.idle;
+      state = state.copyWith(capture: VoiceCaptureState.idle, clearIssue: true);
+      return;
+    }
+    if (lower.contains("exceeded maximum duration") || lower.contains("timed out")) {
+      state = state.copyWith(
+        capture: VoiceCaptureState.idle,
+        issue: const VoiceIssue(
+          kind: VoiceIssueKind.generic,
+          message: "Listening timed out after 30 seconds. Tap to try again.",
+        ),
+      );
       return;
     }
     final VoiceIssue issue;
@@ -269,43 +298,17 @@ class VoiceStateNotifier extends Notifier<VoiceCaptureState> {
         message: "Voice could not start. Try again, or type instead.",
       );
     }
-    ref.read(voiceIssueProvider.notifier).set(issue);
-    state = issue.kind == VoiceIssueKind.generic
-        ? VoiceCaptureState.error
-        : VoiceCaptureState.unavailable;
+    state = state.copyWith(
+      issue: issue,
+      capture: issue.kind == VoiceIssueKind.generic
+          ? VoiceCaptureState.error
+          : VoiceCaptureState.unavailable,
+    );
   }
 }
 
-final voiceCaptureStateProvider = NotifierProvider<VoiceStateNotifier, VoiceCaptureState>(
+final voiceStateProvider = NotifierProvider<VoiceStateNotifier, VoiceState>(
   VoiceStateNotifier.new,
-);
-
-/// Warm standby backed by `StandbyState::PausedWarm` in Rust: pauses new triggers while
-/// models stay loaded. Never cancels an active capture. State follows the `standby` public
-/// event so every UI surface stays in sync.
-class VoiceListeningPausedNotifier extends Notifier<bool> {
-  @override
-  bool build() {
-    ref.listen<AsyncValue<VoicePublicEventDto>>(voicePublicEventsProvider, (_, next) {
-      final event = next.value;
-      if (event != null && event.kind == "standby") {
-        state = event.active ?? false;
-      }
-    });
-    return false;
-  }
-
-  Future<void> setPaused(bool paused) async {
-    final next = await ref.read(ofoBridgeProvider).voiceSetPaused(paused: paused);
-    if (!ref.mounted) return;
-    state = next;
-  }
-
-  Future<void> toggle() => setPaused(!state);
-}
-
-final voiceListeningPausedProvider = NotifierProvider<VoiceListeningPausedNotifier, bool>(
-  VoiceListeningPausedNotifier.new,
 );
 
 class VoicePreviewNotifier extends Notifier<VoicePreviewDto?> {
@@ -316,6 +319,7 @@ class VoicePreviewNotifier extends Notifier<VoicePreviewDto?> {
     final bridge = ref.watch(ofoBridgeProvider);
     _subscription?.cancel();
     _subscription = bridge.voiceSubscribePreview(surfaceId: homeSurfaceId).listen((preview) {
+      _logIfError(preview);
       state = preview;
     });
     ref.onDispose(() {
@@ -326,7 +330,23 @@ class VoicePreviewNotifier extends Notifier<VoicePreviewDto?> {
   }
 
   void show(VoicePreviewDto preview) {
+    _logIfError(preview);
     state = preview;
+  }
+
+  void _logIfError(VoicePreviewDto preview) {
+    final receipt = CommandReceipt.fromVoicePreview(preview);
+    if (!receipt.isError) return;
+    // Log only a fixed error category — never log `receipt.input` / `heardText` (transcripts).
+    final lower = receipt.message.trim().toLowerCase();
+    final code = lower.startsWith("not sent:")
+        ? "not_sent"
+        : lower.startsWith("speech recognition failed")
+        ? "stt_failed"
+        : lower.startsWith("no response from target")
+        ? "no_response"
+        : "request_failed";
+    AppLogger.error("command.receipt.error", code);
   }
 
   void dismiss() {

@@ -266,7 +266,7 @@ class PeerNodeDetailSheet extends ConsumerWidget {
     final shortId = formatShortId(peer.nodeId);
 
     final canViewCapabilities = peer.mode != NodeMode.controller;
-    final canAddPolicy = peer.mode != NodeMode.target && peer.status != NodeStatus.offline;
+    final canAddPolicy = peer.mode != NodeMode.target;
 
     return AppSheetFrame(
       title: peer.name,
@@ -480,10 +480,16 @@ class _PeerCapabilitiesSheet extends StatelessWidget {
                         "Could not query live grants (${polSnapshot.error}). Showing built-in catalog.";
                   } else {
                     final list = polSnapshot.data ?? const <GrantEntryDto>[];
+                    final isCached = list.any((p) => p.label == "cached");
                     granted = {for (final p in list) p.capability: p.grant};
-                    note = list.isEmpty
-                        ? "$peerLabel has not granted any capabilities to this node yet."
-                        : "Showing your ${list.length} granted rule(s) on $peerLabel.";
+                    if (list.isEmpty) {
+                      note = "$peerLabel has not granted any capabilities to this node yet.";
+                    } else if (isCached) {
+                      note =
+                          "$peerLabel is offline — showing ${list.length} cached granted rule(s).";
+                    } else {
+                      note = "Showing your ${list.length} granted rule(s) on $peerLabel.";
+                    }
                   }
                 }
                 return CapabilitiesBrowser(

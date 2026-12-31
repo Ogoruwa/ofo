@@ -116,10 +116,11 @@ class _AuditRouteState extends ConsumerState<AuditRoute> {
       ),
     );
     final filtered = ref.watch(filteredAuditEntriesProvider);
-    final filter = ref.watch(auditFilterProvider);
-    final roleFilter = ref.watch(auditRoleFilterProvider);
-    final timeSort = ref.watch(auditTimeSortProvider);
-    final timeRange = ref.watch(auditTimeRangeProvider);
+    final filters = ref.watch(auditFiltersProvider);
+    final filter = filters.filter;
+    final roleFilter = filters.roleFilter;
+    final timeSort = filters.timeSort;
+    final timeRange = filters.timeRange;
     final auditHealth = ref.watch(auditHealthProvider);
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
@@ -255,7 +256,7 @@ class _AuditRouteState extends ConsumerState<AuditRoute> {
                           selected: filter == f,
                           visualDensity: VisualDensity.compact,
                           onSelected: (_) {
-                            ref.read(auditFilterProvider.notifier).set(f);
+                            ref.read(auditFiltersProvider.notifier).setFilter(f);
                           },
                         ),
                         const SizedBox(width: AppThemeSpacing.xs),
@@ -273,7 +274,7 @@ class _AuditRouteState extends ConsumerState<AuditRoute> {
                   ],
                   selected: {roleFilter},
                   onSelectionChanged: (sel) {
-                    ref.read(auditRoleFilterProvider.notifier).set(sel.first);
+                    ref.read(auditFiltersProvider.notifier).setRoleFilter(sel.first);
                   },
                 ),
                 const SizedBox(height: AppThemeSpacing.xs),
@@ -293,8 +294,8 @@ class _AuditRouteState extends ConsumerState<AuditRoute> {
                                 visualDensity: VisualDensity.compact,
                                 onSelected: (_) {
                                   ref
-                                      .read(auditTimeRangeProvider.notifier)
-                                      .set(AuditTimeRange.values[i]);
+                                      .read(auditFiltersProvider.notifier)
+                                      .setTimeRange(AuditTimeRange.values[i]);
                                 },
                               ),
                             ],
@@ -317,7 +318,7 @@ class _AuditRouteState extends ConsumerState<AuditRoute> {
                         final next = timeSort == AuditTimeSort.newest
                             ? AuditTimeSort.oldest
                             : AuditTimeSort.newest;
-                        ref.read(auditTimeSortProvider.notifier).set(next);
+                        ref.read(auditFiltersProvider.notifier).setTimeSort(next);
                       },
                     ),
                   ],
@@ -404,7 +405,7 @@ class _AuditEntryCard extends StatelessWidget {
       AuditOutcome.killed => AppTone.crimson,
       AuditOutcome.denied => AppTone.amber,
       AuditOutcome.confirmed => AppTone.cool,
-      AuditOutcome.executed => AppTone.neutral,
+      AuditOutcome.executed => AppTone.green,
     };
   }
 

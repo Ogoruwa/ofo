@@ -141,7 +141,7 @@ pub const MAX_PENDING_HANDSHAKES: usize = 64;
 pub const MAX_PENDING_HANDSHAKES_PER_IP: usize = 8;
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const REVOCATION_CHECK_INTERVAL: Duration = Duration::from_millis(500);
-const HANDSHAKE_LOG_COOLDOWN_MS: u64 = 10_000;
+const HANDSHAKE_LOG_COOLDOWN_MS: u64 = 60_000;
 
 fn log_handshake_failure(peer_ip: IpAddr, reason: &str) {
     static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);

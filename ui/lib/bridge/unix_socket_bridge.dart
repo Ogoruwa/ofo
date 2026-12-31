@@ -331,6 +331,8 @@ class UnixSocketOfoBridge implements OfoBridge {
         _publicEvents.add(VoicePublicEventDto(kind: "mic_active", active: map.boolVal("active")));
       case "voice.standby":
         _publicEvents.add(VoicePublicEventDto(kind: "standby", active: map.boolVal("paused")));
+      case "voice.timed_out":
+        _publicEvents.add(const VoicePublicEventDto(kind: "timed_out", succeeded: false));
       case "voice.wake_detected":
         _publicEvents.add(const VoicePublicEventDto(kind: "wake_detected"));
       case "voice.listening_started":
@@ -446,6 +448,7 @@ class UnixSocketOfoBridge implements OfoBridge {
       requestId: requestId,
       challengeId: challengeId ?? res.argMap.strVal("challenge_id"),
       capability: capability,
+      targetLabel: res.argMap.strVal("target_label"),
       dispatchAttempted: true,
       freshUnlockRequired: false,
       otpRequired: false,

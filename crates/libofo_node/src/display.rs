@@ -291,12 +291,87 @@ pub fn short_node_id(display_id: &str) -> String {
     format!("{prefix}{suffix}")
 }
 
-/// Formats a Peer for UI messages using its friendly name directly, falling back to its
-/// short ID only when the name is blank.
-pub fn format_peer_label(friendly_name: &str, display_id: &str) -> String {
-    let trimmed = friendly_name.trim();
+/// Returns `true` when user text explicitly addresses the local device
+/// (so `active_target` forwarding should be skipped).
+pub fn mentions_local_target(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    lower.contains("this device")
+        || lower.contains("my device")
+        || lower.contains("myself")
+        || lower.contains("self")
+        || lower.contains("local")
+}
+
+/// Returns `true` when `ident` matches a peer's `display_id`, `name`, or hex `node_id`
+/// (exact or ASCII case-insensitive).
+pub fn peer_matches_ident(
+    display_id: &str,
+    name: &str,
+    node_id: &[u8; 32],
+    ident: &str,
+    lower: &str,
+) -> bool {
+    let hex_id: String = node_id.iter().map(|b| format!("{b:02x}")).collect();
+    display_id == ident
+        || name == ident
+        || hex_id == lower
+        || display_id.to_ascii_lowercase() == lower
+        || name.to_ascii_lowercase() == lower
+}
+
+/// Resolves matching `(display_id, node_id)` pairs across `controller.db` and `target.db`,
+/// deduplicated by `node_id` and `display_id`.
+pub fn resolve_peer_identities(
+    node: &crate::OfoNode,
+    ident: &str,
+    include_revoked: bool,
+) -> Vec<(String, [u8; 32])> {
+    let trimmed = ident.trim();
     if trimmed.is_empty() {
-        short_node_id(display_id)
+        return Vec::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let mut resolved: Vec<(String, [u8; 32])> = Vec::new();
+    if let Some(cdb) = node.controller_db()
+        && let Ok(peers) = cdb.list_peers(include_revoked)
+    {
+        for p in peers {
+            if peer_matches_ident(&p.display_id, &p.name, &p.node_id, trimmed, &lower)
+                && !resolved
+                    .iter()
+                    .any(|(d, id)| d == &p.display_id || id == &p.node_id)
+            {
+                resolved.push((p.display_id, p.node_id));
+            }
+        }
+    }
+    if let Some(tdb) = node.target_db()
+        && let Ok(ctrls) = tdb.list_paired_controllers(include_revoked)
+    {
+        for c in ctrls {
+            if peer_matches_ident(
+                &c.display_id,
+                &c.name,
+                &c.controller_node_id,
+                trimmed,
+                &lower,
+            ) && !resolved
+                .iter()
+                .any(|(d, id)| d == &c.display_id || id == &c.controller_node_id)
+            {
+                resolved.push((c.display_id, c.controller_node_id));
+            }
+        }
+    }
+    resolved
+}
+
+/// Returns a Peer's trimmed `node_name`, falling back to `short_node_id(node_id)` only when
+/// `node_name` is blank.
+pub fn peer_label_or_short(node_name: &str, node_id: &str) -> String {
+    let trimmed = node_name.trim();
+    if trimmed.is_empty() {
+        short_node_id(node_id)
     } else {
         trimmed.to_owned()
     }
@@ -342,8 +417,8 @@ mod tests {
     fn short_id_and_peer_label_format_cleanly() {
         let full = "2unwieutcqgswg2zvzjotlxiyk7hfiktnx2y4ssdujgynw4adfbq";
         assert_eq!(short_node_id(full), "2unwdfbq");
-        assert_eq!(format_peer_label("office-laptop", full), "office-laptop");
-        assert_eq!(format_peer_label("  ", full), "2unwdfbq");
+        assert_eq!(peer_label_or_short("office-laptop", full), "office-laptop");
+        assert_eq!(peer_label_or_short("  ", full), "2unwdfbq");
     }
 
     #[test]

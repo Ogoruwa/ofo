@@ -14,6 +14,15 @@ class CommandReceipt {
 
   const CommandReceipt({required this.input, this.targetLabel, required this.message});
 
+  /// Whether this receipt reports a send/recognition/target error rather than a normal outcome.
+  bool get isError {
+    final lower = message.trim().toLowerCase();
+    return lower.startsWith("not sent:") ||
+        lower.startsWith("speech recognition failed") ||
+        lower.startsWith("request failed") ||
+        lower.startsWith("no response from target");
+  }
+
   /// Builds a [CommandReceipt] from an ephemeral [VoicePreviewDto], splitting out the
   /// optional `Target: <label>\n<message>` prefix emitted by Rust.
   factory CommandReceipt.fromVoicePreview(VoicePreviewDto preview) {
@@ -49,13 +58,31 @@ class CommandReceiptCard extends StatelessWidget {
 
     return AppSurfaceCard(
       key: const Key("voice_preview_banner"),
+      borderColor: receipt.isError ? scheme.error : null,
       padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              const Expanded(child: AppSectionLabel("Command receipt")),
+              const AppSectionLabel("Command receipt"),
+              if (receipt.targetLabel != null) ...[
+                const SizedBox(width: 6),
+                Icon(Icons.arrow_forward_rounded, size: 13, color: scheme.onSurfaceVariant),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    receipt.targetLabel!,
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: scheme.onSurface,
+                      fontWeight: FontWeight.w600,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ] else
+                const Spacer(),
               IconButton(
                 onPressed: onDismiss,
                 tooltip: "Dismiss receipt",
@@ -66,14 +93,7 @@ class CommandReceiptCard extends StatelessWidget {
               ),
             ],
           ),
-          if (receipt.targetLabel != null)
-            Text(
-              receipt.input.isNotEmpty
-                  ? "${receipt.input} → Target: ${receipt.targetLabel}"
-                  : "Target: ${receipt.targetLabel}",
-              style: theme.textTheme.bodyMedium?.copyWith(color: scheme.onSurface),
-            )
-          else if (receipt.input.isNotEmpty)
+          if (receipt.input.isNotEmpty)
             Text(
               receipt.input,
               style: theme.textTheme.bodyMedium?.copyWith(color: scheme.onSurface),
@@ -81,7 +101,9 @@ class CommandReceiptCard extends StatelessWidget {
           if (receipt.message.isNotEmpty)
             Text(
               receipt.message,
-              style: theme.textTheme.bodyMedium?.copyWith(color: scheme.onSurfaceVariant),
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: receipt.isError ? scheme.error : scheme.onSurfaceVariant,
+              ),
             ),
         ],
       ),

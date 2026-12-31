@@ -267,7 +267,7 @@ impl EmbeddedCommandHandler {
             warm,
             neg,
             HappyEyeballsConfig::default(),
-            None,
+            libofo_node::cached_peer_manifest_hash(&self.node, peer_id),
             ControllerSessionConfig::from_settings(&self.node.settings()),
             Arc::new(BoottimeClockSource),
         )
@@ -286,6 +286,7 @@ impl EmbeddedCommandHandler {
         let frame = match self.open_peer_session(&peer_id).await {
             Ok(mut sess) => match sess.send_command(cmd).await {
                 Ok(f) => {
+                    libofo_node::clear_peer_capabilities_if_unknown(&self.node, &peer_id, &f);
                     self.record_challenge(&f, ChallengeTarget::Remote(peer_id));
                     f
                 }

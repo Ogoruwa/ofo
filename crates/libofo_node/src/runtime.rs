@@ -603,6 +603,111 @@ pub trait NodeRuntime: Send + Sync {
             "OTP enrollment is not configured on this daemon.".into(),
         ))
     }
+
+    /// Removes a revoked Controller's Tier 3 Standard OTP secret when an OTP store is attached.
+    fn remove_controller_otp(&self, _controller_node_id: &[u8; 32]) -> Result<(), NodeError> {
+        Ok(())
+    }
+}
+
+/// Outcome of a single authenticated 1-RTT `Noise_IK` `Ping`/`Pong` reachability probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerProbeResult {
+    pub display_id: String,
+    pub reachable: bool,
+    pub last_seen_unix_ms: u64,
+}
+
+/// Concurrently probes all non-revoked paired Peers for a Controller/Dual node using
+/// short-budget 1-RTT `Noise_IK` `Ping`/`Pong` keepalives. Updates `last_seen_unix_ms` and
+/// authenticated endpoints on success; never evicts cached endpoints on failure.
+pub async fn probe_peers(
+    runtime: &Arc<dyn NodeRuntime>,
+    clock: Arc<dyn crate::clock::ClockSource>,
+) -> Vec<PeerProbeResult> {
+    let Some(cdb) = runtime.node().controller_db() else {
+        return Vec::new();
+    };
+    let peers = cdb.list_peers(false).unwrap_or_default();
+    if peers.is_empty() {
+        return Vec::new();
+    }
+    let warm_cache = runtime
+        .warm_cache()
+        .unwrap_or_else(|| Arc::new(crate::transport::WarmDiscoveryCache::default()));
+    let neg_cache = runtime
+        .negative_cache()
+        .unwrap_or_else(|| Arc::new(crate::transport::NegativeEndpointCache::default()));
+    let mut set = tokio::task::JoinSet::new();
+    for peer in peers {
+        let runtime_c = Arc::clone(runtime);
+        let warm_c = Arc::clone(&warm_cache);
+        let neg_c = Arc::clone(&neg_cache);
+        let clock_c = Arc::clone(&clock);
+        set.spawn(async move {
+            let node_c = runtime_c.node();
+            let probe_timeout = std::time::Duration::from_millis(2_500);
+            let res = tokio::time::timeout(probe_timeout, async {
+                let ik = crate::transport::connect_ik_happy_eyeballs(
+                    node_c,
+                    &peer.node_id,
+                    &warm_c,
+                    &neg_c,
+                    crate::transport::HappyEyeballsConfig {
+                        cached_head_start_ms: 350,
+                        total_budget_ms: 2_200,
+                        ..crate::transport::HappyEyeballsConfig::default()
+                    },
+                )
+                .await?;
+                let (mut sess, _) = crate::ControllerSession::open_over_ik(
+                    node_c,
+                    ik,
+                    crate::transport::cached_peer_manifest_hash(node_c, &peer.node_id),
+                    crate::transport::ControllerSessionConfig::from_settings(&node_c.settings()),
+                    clock_c,
+                )
+                .await?;
+                sess.send_keepalive().await?;
+                Ok::<(), crate::transport::TransportError>(())
+            })
+            .await;
+            let reachable = matches!(res, Ok(Ok(())));
+            let last_seen_unix_ms = if reachable {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                    .unwrap_or(0);
+                if let Some(cdb) = node_c.controller_db() {
+                    let _ = cdb.touch_peer_last_seen(&peer.node_id, now);
+                }
+                if let Some(tdb) = node_c.target_db() {
+                    let _ = tdb.touch_controller_last_seen(&peer.node_id, now);
+                }
+                now
+            } else {
+                node_c
+                    .controller_db()
+                    .and_then(|db| db.peer_last_seen_map().ok())
+                    .and_then(|m| m.get(&peer.node_id).copied())
+                    .unwrap_or(0)
+                    .max(peer.paired_at_unix_ms)
+            };
+            PeerProbeResult {
+                display_id: peer.display_id,
+                reachable,
+                last_seen_unix_ms,
+            }
+        });
+    }
+    let mut out = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok(item) = joined {
+            out.push(item);
+        }
+    }
+    out.sort_by(|a, b| a.display_id.cmp(&b.display_id));
+    out
 }
 
 /// Default command handler validating catalog schemas and local Tier 9 Kill.

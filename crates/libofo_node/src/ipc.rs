@@ -639,6 +639,7 @@ fn voice_control_event_to_frame(ev: crate::voice::VoiceControlEvent) -> pb::Fram
         VoiceControlEvent::Standby { paused } => {
             ("voice.standby", vec![bool_arg("paused", paused)])
         }
+        VoiceControlEvent::TimedOut => ("voice.timed_out", Vec::new()),
         VoiceControlEvent::Lifecycle(life) => match life {
             VoiceLifecycleEvent::WakeDetected => ("voice.wake_detected", Vec::new()),
             VoiceLifecycleEvent::ListeningStarted => ("voice.listening_started", Vec::new()),
@@ -1493,9 +1494,10 @@ async fn open_paired_peer_session(
             err.to_string(),
         ))
     })?;
+    let lower = ident.to_ascii_lowercase();
     let Some(peer) = peers
         .into_iter()
-        .find(|p| p.display_id == ident || p.name == ident)
+        .find(|p| peer_matches_ident(&p.display_id, &p.name, &p.node_id, ident, &lower))
     else {
         return Err(Box::new(err_frame(
             req_id.to_vec(),
@@ -1525,7 +1527,7 @@ async fn open_paired_peer_session(
         let (sess, _) = crate::ControllerSession::open_over_ik(
             node,
             ik,
-            None,
+            crate::transport::cached_peer_manifest_hash(node, &peer.node_id),
             crate::transport::ControllerSessionConfig::from_settings(&node.settings()),
             Arc::new(crate::clock::BoottimeClockSource),
         )
@@ -1552,17 +1554,24 @@ async fn open_paired_peer_session(
             ),
         )));
     };
-    let (sess, _) = crate::ControllerSession::open(node, &peer.node_id, addr, None)
-        .await
-        .map_err(|err| {
-            Box::new(err_frame(
-                req_id.to_vec(),
-                pb::ErrorCode::Denied,
-                format!("Could not reach peer `{ident}`: {err}"),
-            ))
-        })?;
+    let (sess, _) = crate::ControllerSession::open(
+        node,
+        &peer.node_id,
+        addr,
+        crate::transport::cached_peer_manifest_hash(node, &peer.node_id),
+    )
+    .await
+    .map_err(|err| {
+        Box::new(err_frame(
+            req_id.to_vec(),
+            pb::ErrorCode::Denied,
+            format!("Could not reach peer `{ident}`: {err}"),
+        ))
+    })?;
     Ok((peer, sess))
 }
+
+use crate::display::{peer_matches_ident, resolve_peer_identities};
 
 async fn handle_admin_command(
     runtime: &Arc<dyn NodeRuntime>,
@@ -2460,90 +2469,19 @@ async fn handle_admin_command(
         }
 
         admin_ops::PAIR_PROBE => {
-            let Some(cdb) = node.controller_db() else {
-                // Target-only nodes never initiate outbound Controller probes.
-                return ok_result(req_id, Vec::new(), Vec::new());
-            };
-            let peers = cdb.list_peers(false).unwrap_or_default();
-            if peers.is_empty() {
-                return ok_result(req_id, Vec::new(), Vec::new());
-            }
-            let warm_cache = runtime
-                .warm_cache()
-                .unwrap_or_else(|| Arc::new(crate::transport::WarmDiscoveryCache::default()));
-            let neg_cache = runtime
-                .negative_cache()
-                .unwrap_or_else(|| Arc::new(crate::transport::NegativeEndpointCache::default()));
-            let mut set = tokio::task::JoinSet::new();
-            for peer in peers {
-                let runtime_c = Arc::clone(runtime);
-                let warm_c = Arc::clone(&warm_cache);
-                let neg_c = Arc::clone(&neg_cache);
-                set.spawn(async move {
-                    let node_c = runtime_c.node();
-                    let probe_timeout = std::time::Duration::from_millis(2_500);
-                    let res = tokio::time::timeout(probe_timeout, async {
-                        let ik = crate::transport::connect_ik_happy_eyeballs(
-                            node_c,
-                            &peer.node_id,
-                            &warm_c,
-                            &neg_c,
-                            crate::transport::HappyEyeballsConfig {
-                                cached_head_start_ms: 350,
-                                total_budget_ms: 2_200,
-                                ..crate::transport::HappyEyeballsConfig::default()
-                            },
-                        )
-                        .await?;
-                        let (mut sess, _) = crate::ControllerSession::open_over_ik(
-                            node_c,
-                            ik,
-                            None,
-                            crate::transport::ControllerSessionConfig::from_settings(
-                                &node_c.settings(),
-                            ),
-                            Arc::new(crate::clock::BoottimeClockSource),
-                        )
-                        .await?;
-                        sess.send_keepalive().await?;
-                        Ok::<(), crate::transport::TransportError>(())
+            let results =
+                crate::probe_peers(runtime, Arc::new(crate::clock::BoottimeClockSource)).await;
+            let items: Vec<pb::Choice> = results
+                .into_iter()
+                .map(|r| pb::Choice {
+                    id: r.display_id,
+                    label: serde_json::json!({
+                        "reachable": r.reachable,
+                        "last_seen_unix_ms": r.last_seen_unix_ms,
                     })
-                    .await;
-                    let reachable = matches!(res, Ok(Ok(())));
-                    let last_seen_unix_ms = if reachable {
-                        let now = now_unix_ms();
-                        if let Some(cdb) = node_c.controller_db() {
-                            let _ = cdb.touch_peer_last_seen(&peer.node_id, now);
-                        }
-                        if let Some(tdb) = node_c.target_db() {
-                            let _ = tdb.touch_controller_last_seen(&peer.node_id, now);
-                        }
-                        now
-                    } else {
-                        node_c
-                            .controller_db()
-                            .and_then(|db| db.peer_last_seen_map().ok())
-                            .and_then(|m| m.get(&peer.node_id).copied())
-                            .unwrap_or(0)
-                            .max(peer.paired_at_unix_ms)
-                    };
-                    (peer.display_id, reachable, last_seen_unix_ms)
-                });
-            }
-            let mut items = Vec::new();
-            while let Some(joined) = set.join_next().await {
-                if let Ok((id, reachable, last_seen_unix_ms)) = joined {
-                    items.push(pb::Choice {
-                        id,
-                        label: serde_json::json!({
-                            "reachable": reachable,
-                            "last_seen_unix_ms": last_seen_unix_ms,
-                        })
-                        .to_string(),
-                    });
-                }
-            }
-            items.sort_by(|a, b| a.id.cmp(&b.id));
+                    .to_string(),
+                })
+                .collect();
             ok_result(req_id, Vec::new(), items)
         }
 
@@ -2567,16 +2505,30 @@ async fn handle_admin_command(
                     "Missing required string argument `peer_id`.",
                 );
             };
+            let resolved = resolve_peer_identities(node, peer_id, false);
             let mut revoked_any = false;
-            if let Some(cdb) = node.controller_db()
-                && let Ok(changed) = cdb.revoke_peer_by_display_id(peer_id)
-            {
-                revoked_any |= changed;
-            }
-            if let Some(tdb) = node.target_db()
-                && let Ok(changed) = tdb.revoke_controller_by_display_id(peer_id)
-            {
-                revoked_any |= changed;
+            for (display_id, node_bytes) in &resolved {
+                let mut changed_here = false;
+                if let Some(cdb) = node.controller_db()
+                    && let Ok(changed) = cdb.revoke_peer_by_display_id(display_id)
+                {
+                    changed_here |= changed;
+                }
+                if let Some(tdb) = node.target_db()
+                    && let Ok(changed) = tdb.revoke_controller_by_display_id(display_id)
+                {
+                    changed_here |= changed;
+                }
+                if changed_here {
+                    revoked_any = true;
+                    if let Err(err) = runtime.remove_controller_otp(node_bytes) {
+                        return err_frame(
+                            req_id,
+                            pb::ErrorCode::Denied,
+                            format!("Peer revoked, but its OTP secret remains: {err}"),
+                        );
+                    }
+                }
             }
             if !revoked_any {
                 return err_frame(
@@ -2638,16 +2590,19 @@ async fn handle_admin_command(
                     "Peer name cannot be empty.",
                 );
             }
+            let resolved = resolve_peer_identities(node, peer_id, false);
             let mut renamed_any = false;
-            if let Some(cdb) = node.controller_db()
-                && let Ok(changed) = cdb.rename_peer_by_display_id(peer_id, name)
-            {
-                renamed_any |= changed;
-            }
-            if let Some(tdb) = node.target_db()
-                && let Ok(changed) = tdb.rename_controller_by_display_id(peer_id, name)
-            {
-                renamed_any |= changed;
+            for (display_id, _) in &resolved {
+                if let Some(cdb) = node.controller_db()
+                    && let Ok(changed) = cdb.rename_peer_by_display_id(display_id, name)
+                {
+                    renamed_any |= changed;
+                }
+                if let Some(tdb) = node.target_db()
+                    && let Ok(changed) = tdb.rename_controller_by_display_id(display_id, name)
+                {
+                    renamed_any |= changed;
+                }
             }
             if !renamed_any {
                 return err_frame(
@@ -2675,8 +2630,22 @@ async fn handle_admin_command(
         }
 
         admin_ops::CAPABILITIES_LIST => {
+            let peer_cap_ids: Option<std::collections::HashSet<String>> =
+                arg_str(&cmd.args, "node_id")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|ident| {
+                        resolve_peer_identities(node, ident, false)
+                            .into_iter()
+                            .next()
+                            .and_then(|(_, pid)| {
+                                crate::transport::cached_peer_capabilities(node, &pid)
+                            })
+                            .map(|list| list.capabilities.into_iter().map(|c| c.id).collect())
+                    });
             let items = ofo_catalog::BUILTIN_CAPABILITIES
                 .iter()
+                .filter(|cap| peer_cap_ids.as_ref().is_none_or(|ids| ids.contains(cap.id)))
                 .map(|cap| {
                     let tier_label = match cap.tier {
                         ofo_catalog::Tier::Read => "Read",
@@ -2710,29 +2679,45 @@ async fn handle_admin_command(
             else {
                 return err_frame(req_id, pb::ErrorCode::InvalidArgs, "Missing peer node_id.");
             };
-            let (_, mut sess) = match open_paired_peer_session(runtime, node, ident, &req_id).await
+            let (grants, from_cache) = match open_paired_peer_session(runtime, node, ident, &req_id)
+                .await
             {
-                Ok(v) => v,
-                Err(err_f) => return *err_f,
-            };
-            let grants = match sess.query_grants().await {
-                Ok(g) => g,
-                Err(err) => {
-                    return err_frame(
-                        req_id,
-                        pb::ErrorCode::Denied,
-                        format!("Could not query policies from peer: {err}"),
-                    );
+                Ok((peer, mut sess)) => match sess.query_grants().await {
+                    Ok(g) => {
+                        crate::transport::cache_peer_grants(node, &peer.node_id, &g);
+                        (g, false)
+                    }
+                    Err(err) => match crate::transport::cached_peer_grants(node, &peer.node_id) {
+                        Some(cached) => (cached, true),
+                        None => {
+                            return err_frame(
+                                req_id,
+                                pb::ErrorCode::Denied,
+                                format!("Could not query policies from peer: {err}"),
+                            );
+                        }
+                    },
+                },
+                Err(err_f) => {
+                    let fallback = resolve_peer_identities(node, ident, false)
+                        .into_iter()
+                        .next()
+                        .and_then(|(_, pid)| crate::transport::cached_peer_grants(node, &pid));
+                    match fallback {
+                        Some(cached) => (cached, true),
+                        None => return *err_f,
+                    }
                 }
             };
             let self_display = node.identity().display_id();
+            let cache_label = if from_cache { "cached" } else { "" };
             let items = grants
                 .into_iter()
                 .map(|g| pb::Choice {
                     id: format!("{self_display}:{}", g.capability),
                     label: serde_json::json!({
                         "grant": g.grant,
-                        "label": "",
+                        "label": cache_label,
                     })
                     .to_string(),
                 })
@@ -2745,7 +2730,7 @@ async fn handle_admin_command(
                 return err_frame(
                     req_id,
                     pb::ErrorCode::Denied,
-                    "This node is running in controller-only mode.",
+                    "Grants are only available on target or dual nodes.",
                 );
             };
             let filter_id = match arg_str(&cmd.args, "controller") {
@@ -3108,10 +3093,11 @@ async fn handle_admin_command(
                     Ok(p) => p,
                     Err(err) => return err_frame(req_id, pb::ErrorCode::Denied, err.to_string()),
                 };
-                match peers.into_iter().find(|p| {
-                    let hex_id: String = p.node_id.iter().map(|b| format!("{b:02x}")).collect();
-                    p.display_id == raw || hex_id == raw
-                }) {
+                let lower = raw.to_ascii_lowercase();
+                match peers
+                    .into_iter()
+                    .find(|p| peer_matches_ident(&p.display_id, &p.name, &p.node_id, raw, &lower))
+                {
                     Some(peer) => Some(peer.node_id),
                     None => {
                         return err_frame(

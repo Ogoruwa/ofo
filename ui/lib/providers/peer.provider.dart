@@ -4,6 +4,7 @@ import "package:flutter/widgets.dart";
 import "package:flutter_riverpod/flutter_riverpod.dart";
 
 import "package:ofo_ozi/generated/bridge/api.dart";
+import "package:ofo_ozi/models/home_summary.model.dart";
 import "package:ofo_ozi/models/node.model.dart";
 import "package:ofo_ozi/providers/bridge.provider.dart";
 import "package:ofo_ozi/providers/node.provider.dart";
@@ -237,3 +238,20 @@ class PeerNodesNotifier extends Notifier<List<PeerNode>> {
 }
 
 final peersProvider = NotifierProvider<PeerNodesNotifier, List<PeerNode>>(PeerNodesNotifier.new);
+
+final homeSummaryProvider = Provider<HomeSummary>((ref) {
+  final peers = ref.watch(peersProvider);
+  final online = peers.where((peer) => peer.status == NodeStatus.online).length;
+  final active = peers.where((peer) => peer.isActiveTarget).firstOrNull;
+
+  return HomeSummary(
+    totalNodes: peers.length,
+    onlineNodes: online,
+    quickActionsCount: 0,
+    activeTargetLabel: active?.name ?? "No active target",
+    lastAuditSummary: "",
+    auditChainIntact: false,
+    triggerModeLabel: "Tap to speak",
+    tierCeilingLabel: "Standard",
+  );
+});

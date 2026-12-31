@@ -8,6 +8,11 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use crate::db::{blob_to_32, open_secure_sqlite};
 use crate::error::NodeError;
 
+/// Cached `(manifest_hash, capabilities_blob)` for a paired Peer.
+pub type CachedPeerCapabilities = ([u8; 32], Vec<u8>);
+
+type PeerCapabilitiesRow = (Option<Vec<u8>>, Option<Vec<u8>>);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerRecord {
     pub node_id: [u8; 32],
@@ -73,7 +78,10 @@ impl ControllerDb {
                 paired_at_unix_ms INTEGER NOT NULL,
                 revoked INTEGER NOT NULL DEFAULT 0,
                 version TEXT NOT NULL DEFAULT '',
-                platform TEXT NOT NULL DEFAULT ''
+                platform TEXT NOT NULL DEFAULT '',
+                manifest_hash BLOB,
+                capabilities_blob BLOB,
+                grants_blob BLOB
             );
             CREATE TABLE IF NOT EXISTS peer_endpoints (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -120,6 +128,9 @@ impl ControllerDb {
             "ALTER TABLE peers ADD COLUMN last_seen_unix_ms INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        let _ = conn.execute("ALTER TABLE peers ADD COLUMN manifest_hash BLOB", []);
+        let _ = conn.execute("ALTER TABLE peers ADD COLUMN capabilities_blob BLOB", []);
+        let _ = conn.execute("ALTER TABLE peers ADD COLUMN grants_blob BLOB", []);
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -266,11 +277,17 @@ impl ControllerDb {
         Ok(out)
     }
 
-    /// Marks a Peer revoked by `display_id` or `node_id`. Returns `true` if a row changed.
+    /// Marks a Peer revoked by `display_id` or `node_id` and clears cached peer metadata.
+    /// Returns `true` if a row changed.
     pub fn revoke_peer_by_display_id(&self, display_id: &str) -> Result<bool, NodeError> {
         let conn = self.conn.lock().expect("controller.db mutex poisoned");
         let changed = conn.execute(
-            "UPDATE peers SET revoked = 1 WHERE display_id = ?1",
+            "UPDATE peers
+             SET revoked = 1,
+                 manifest_hash = NULL,
+                 capabilities_blob = NULL,
+                 grants_blob = NULL
+             WHERE display_id = ?1",
             params![display_id],
         )?;
         Ok(changed > 0)
@@ -626,6 +643,108 @@ impl ControllerDb {
         row.map(|bytes| blob_to_32(&bytes, "controller_meta.active_target"))
             .transpose()
     }
+
+    /// Returns the cached 32-byte BLAKE3 capability `manifest_hash` for an active Peer, if both
+    /// the hash and serialized `capabilities_blob` are stored.
+    pub fn peer_manifest_hash(&self, node_id: &[u8; 32]) -> Result<Option<[u8; 32]>, NodeError> {
+        let conn = self.conn.lock().expect("controller.db mutex poisoned");
+        let row: Option<Option<Vec<u8>>> = conn
+            .query_row(
+                "SELECT manifest_hash FROM peers
+                 WHERE node_id = ?1 AND revoked = 0 AND capabilities_blob IS NOT NULL",
+                params![node_id.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match row.flatten() {
+            Some(bytes) => Ok(Some(blob_to_32(&bytes, "peers.manifest_hash")?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Persists the verified capability manifest hash and compact serialized `CapabilityList` blob.
+    pub fn set_peer_capabilities(
+        &self,
+        node_id: &[u8; 32],
+        manifest_hash: &[u8; 32],
+        capabilities_blob: &[u8],
+    ) -> Result<(), NodeError> {
+        let conn = self.conn.lock().expect("controller.db mutex poisoned");
+        conn.execute(
+            "UPDATE peers
+             SET manifest_hash = ?2, capabilities_blob = ?3
+             WHERE node_id = ?1 AND revoked = 0",
+            params![
+                node_id.as_slice(),
+                manifest_hash.as_slice(),
+                capabilities_blob,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the cached `(manifest_hash, capabilities_blob)` for an active Peer, if stored.
+    pub fn peer_capabilities(
+        &self,
+        node_id: &[u8; 32],
+    ) -> Result<Option<CachedPeerCapabilities>, NodeError> {
+        let conn = self.conn.lock().expect("controller.db mutex poisoned");
+        let row: Option<PeerCapabilitiesRow> = conn
+            .query_row(
+                "SELECT manifest_hash, capabilities_blob FROM peers WHERE node_id = ?1 AND revoked = 0",
+                params![node_id.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some((Some(hash_bytes), Some(blob))) => Ok(Some((
+                blob_to_32(&hash_bytes, "peers.manifest_hash")?,
+                blob,
+            ))),
+            _ => Ok(None),
+        }
+    }
+
+    /// Clears the cached capability manifest hash and blob for a Peer so the next handshake
+    /// re-fetches `CapabilityList`.
+    pub fn clear_peer_capabilities(&self, node_id: &[u8; 32]) -> Result<(), NodeError> {
+        let conn = self.conn.lock().expect("controller.db mutex poisoned");
+        conn.execute(
+            "UPDATE peers SET manifest_hash = NULL, capabilities_blob = NULL WHERE node_id = ?1",
+            params![node_id.as_slice()],
+        )?;
+        Ok(())
+    }
+
+    /// Persists the UI-only cached `pb::PolicyQueryResponse` bytes for a Peer.
+    ///
+    /// Security invariant: this cache is strictly for offline UI display and MUST NEVER be used
+    /// to gate, deny, or short-circuit commands. The Target is always the sole authority.
+    pub fn set_peer_grants_cache(
+        &self,
+        node_id: &[u8; 32],
+        grants_blob: &[u8],
+    ) -> Result<(), NodeError> {
+        let conn = self.conn.lock().expect("controller.db mutex poisoned");
+        conn.execute(
+            "UPDATE peers SET grants_blob = ?2 WHERE node_id = ?1 AND revoked = 0",
+            params![node_id.as_slice(), grants_blob],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the UI-only cached `pb::PolicyQueryResponse` bytes for an active Peer, if stored.
+    pub fn peer_grants_cache(&self, node_id: &[u8; 32]) -> Result<Option<Vec<u8>>, NodeError> {
+        let conn = self.conn.lock().expect("controller.db mutex poisoned");
+        let row: Option<Option<Vec<u8>>> = conn
+            .query_row(
+                "SELECT grants_blob FROM peers WHERE node_id = ?1 AND revoked = 0",
+                params![node_id.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(row.flatten())
+    }
 }
 
 #[cfg(test)]
@@ -746,5 +865,64 @@ mod tests {
         assert_eq!(db.active_target().unwrap(), Some(target));
         db.set_active_target(None).unwrap();
         assert_eq!(db.active_target().unwrap(), None);
+    }
+
+    #[test]
+    fn peer_capability_and_grant_caches_persist_and_clear_on_revoke() {
+        let dir = TempDir::new().unwrap();
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let db = ControllerDb::open(&dir.path().join("controller.db")).unwrap();
+
+        let peer = PeerRecord {
+            node_id: [0x11u8; 32],
+            display_id: "peer-cache-1".into(),
+            name: "Kitchen".into(),
+            static_pubkey: [0x22u8; 32],
+            paired_at_unix_ms: 1_000,
+            revoked: false,
+            version: "0.1.0".into(),
+            platform: "android".into(),
+        };
+        db.upsert_peer(&peer).unwrap();
+
+        assert_eq!(db.peer_manifest_hash(&peer.node_id).unwrap(), None);
+        assert_eq!(db.peer_capabilities(&peer.node_id).unwrap(), None);
+        assert_eq!(db.peer_grants_cache(&peer.node_id).unwrap(), None);
+
+        let hash = [0xABu8; 32];
+        let cap_blob = vec![0x01, 0x02, 0x03];
+        let grant_blob = vec![0x0A, 0x0B];
+        db.set_peer_capabilities(&peer.node_id, &hash, &cap_blob)
+            .unwrap();
+        db.set_peer_grants_cache(&peer.node_id, &grant_blob)
+            .unwrap();
+
+        assert_eq!(db.peer_manifest_hash(&peer.node_id).unwrap(), Some(hash));
+        assert_eq!(
+            db.peer_capabilities(&peer.node_id).unwrap(),
+            Some((hash, cap_blob.clone()))
+        );
+        assert_eq!(
+            db.peer_grants_cache(&peer.node_id).unwrap(),
+            Some(grant_blob)
+        );
+
+        // Clearing capabilities leaves the UI-only grant cache intact.
+        db.clear_peer_capabilities(&peer.node_id).unwrap();
+        assert_eq!(db.peer_manifest_hash(&peer.node_id).unwrap(), None);
+        assert_eq!(db.peer_capabilities(&peer.node_id).unwrap(), None);
+        assert!(db.peer_grants_cache(&peer.node_id).unwrap().is_some());
+
+        // Re-populate and verify revocation clears both caches.
+        db.set_peer_capabilities(&peer.node_id, &hash, &cap_blob)
+            .unwrap();
+        assert!(db.revoke_peer_by_display_id(&peer.display_id).unwrap());
+        assert_eq!(db.peer_manifest_hash(&peer.node_id).unwrap(), None);
+        assert_eq!(db.peer_capabilities(&peer.node_id).unwrap(), None);
+        assert_eq!(db.peer_grants_cache(&peer.node_id).unwrap(), None);
     }
 }

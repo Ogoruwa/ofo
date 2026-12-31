@@ -22,14 +22,10 @@ class NodeSettingsRoute extends ConsumerStatefulWidget {
 }
 
 class _NodeSettingsRouteState extends ConsumerState<NodeSettingsRoute> with WidgetsBindingObserver {
-  bool _saving = false;
   bool _fgsRunning = false;
   bool _micGranted = true;
   bool _overlayGranted = true;
-  NodeMode? _pendingMode;
   NodeSettingsTab _selectedTab = NodeSettingsTab.controller;
-  String? _statusMessage;
-  bool _isError = false;
 
   @override
   void initState() {
@@ -84,40 +80,23 @@ class _NodeSettingsRouteState extends ConsumerState<NodeSettingsRoute> with Widg
     setState(() => _fgsRunning = running);
   }
 
-  Future<void> _runSave(Future<void> Function() action, {required String successMessage}) async {
-    if (_saving) return;
-    setState(() {
-      _saving = true;
-      _statusMessage = null;
-      _isError = false;
-    });
-    try {
-      await action();
-      if (!mounted) return;
-      setState(() {
-        _statusMessage = successMessage;
-        _isError = false;
-      });
-    } catch (err, stack) {
-      AppLogger.error("node_settings.save", err, stack);
-      if (!mounted) return;
-      setState(() {
-        _statusMessage = err.toString();
-        _isError = true;
-      });
-    } finally {
-      if (mounted) {
-        setState(() {
-          _saving = false;
-          _pendingMode = null;
-        });
-      }
-    }
+  Future<void> _runSave(
+    Future<void> Function() action, {
+    required String successMessage,
+    NodeMode? pendingMode,
+  }) {
+    return ref.read(nodeSettingsSaveProvider.notifier).run(
+      () async {
+        await action();
+        return null;
+      },
+      successMessage: successMessage,
+      pendingMode: pendingMode,
+    );
   }
 
   Future<void> _setNodeMode(NodeMode nodeMode) async {
     setState(() {
-      _pendingMode = nodeMode;
       if (nodeMode == NodeMode.controller) {
         _selectedTab = NodeSettingsTab.controller;
       } else if (nodeMode == NodeMode.target) {
@@ -126,24 +105,33 @@ class _NodeSettingsRouteState extends ConsumerState<NodeSettingsRoute> with Widg
     });
     final nodeNotifier = ref.read(UserConfigProviders.node.notifier);
     final nodeStatusNotifier = ref.read(nodeStatusProvider.notifier);
-    await _runSave(() async {
-      await nodeNotifier.setNodeMode(nodeMode);
-      await nodeStatusNotifier.restart(mode: nodeMode);
-    }, successMessage: "Node mode updated to ${_modeLabel(nodeMode)}.");
+    await _runSave(
+      () async {
+        await nodeNotifier.setNodeMode(nodeMode);
+        await nodeStatusNotifier.restart(mode: nodeMode);
+      },
+      successMessage: "Node mode updated to ${_modeLabel(nodeMode)}.",
+      pendingMode: nodeMode,
+    );
   }
 
   Future<void> _toggleWakeWord(bool enabled) async {
     if (!enabled) {
       final nodeNotifier = ref.read(UserConfigProviders.node.notifier);
       final bridge = ref.read(ofoBridgeProvider);
-      await _runSave(() async {
+      await ref.read(nodeSettingsSaveProvider.notifier).run(() async {
+        // Always persist false first so wake word cannot auto-start on next launch even if
+        // stopping the live listener fails.
         await nodeNotifier.setWakeWordEnabled(false);
+        String? message;
         try {
           await bridge.voiceSetWakeWord(enabled: false);
         } catch (error, stack) {
           AppLogger.error("node_settings.kws_stop", error, stack);
+          message = "Wake word disabled, but stopping the active listener failed.";
         }
         await AndroidOverlay.hide();
+        return message;
       }, successMessage: "Wake word disabled.");
       return;
     }
@@ -173,12 +161,12 @@ class _NodeSettingsRouteState extends ConsumerState<NodeSettingsRoute> with Widg
         if (!micGranted) {
           throw Exception("Microphone permission is required for wake word listening.");
         }
-        await nodeNotifier.setWakeWordEnabled(true);
-        try {
-          await bridge.voiceSetWakeWord(enabled: true, wakePhrase: wakePhrase);
-        } catch (error, stack) {
-          AppLogger.error("node_settings.kws_start", error, stack);
+        // Start KWS before persisting `true` so the UI never claims wake word is on when it failed.
+        final started = await bridge.voiceSetWakeWord(enabled: true, wakePhrase: wakePhrase);
+        if (!started) {
+          throw Exception("Wake word is not available on this device.");
         }
+        await nodeNotifier.setWakeWordEnabled(true);
         if (liveOverlayEnabled && AndroidOverlay.isSupported) {
           if (await AndroidOverlay.canDrawOverlays()) {
             await AndroidOverlay.show(label: "Ọfọ ready");
@@ -200,19 +188,18 @@ class _NodeSettingsRouteState extends ConsumerState<NodeSettingsRoute> with Widg
     final bridge = ref.read(ofoBridgeProvider);
     final wakeEnabled = ref.read(UserConfigProviders.node).value?.wakeWordEnabled ?? false;
     await _runSave(() async {
-      await nodeNotifier.setWakePhrase(updated);
       final savedPhrase = updated.trim().isEmpty ? "Ofo, listen" : updated.trim();
       if (wakeEnabled) {
         final micGranted = await AndroidOverlay.ensureMicPermission();
         if (!micGranted) {
           throw Exception("Microphone permission is required for wake word listening.");
         }
-        try {
-          await bridge.voiceSetWakeWord(enabled: true, wakePhrase: savedPhrase);
-        } catch (error, stack) {
-          AppLogger.error("node_settings.kws_phrase", error, stack);
+        final started = await bridge.voiceSetWakeWord(enabled: true, wakePhrase: savedPhrase);
+        if (!started) {
+          throw Exception("Wake word is not available on this device.");
         }
       }
+      await nodeNotifier.setWakePhrase(updated);
     }, successMessage: "Wake phrase updated.");
   }
 
@@ -295,6 +282,10 @@ class _NodeSettingsRouteState extends ConsumerState<NodeSettingsRoute> with Widg
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final saveState = ref.watch(nodeSettingsSaveProvider);
+    final saving = saveState.saving;
+    final statusMessage = saveState.statusMessage;
+    final isError = saveState.isError;
     final status = ref.watch(nodeStatusProvider);
     final nodeSettings = ref.watch(UserConfigProviders.node).value;
     final wakeWordEnabled = nodeSettings?.wakeWordEnabled ?? false;
@@ -303,7 +294,7 @@ class _NodeSettingsRouteState extends ConsumerState<NodeSettingsRoute> with Widg
     final isDiscoverable = status.visibility == "discoverable" || status.visibility == "lan";
 
     final activeMode =
-        _pendingMode ??
+        saveState.pendingMode ??
         NodeMode.values.firstWhere((m) => m.name == status.mode, orElse: () => NodeMode.controller);
 
     final controllerEnabled = activeMode == NodeMode.controller || activeMode == NodeMode.dual;
@@ -330,7 +321,7 @@ class _NodeSettingsRouteState extends ConsumerState<NodeSettingsRoute> with Widg
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              if (_saving) const LinearProgressIndicator(minHeight: 2),
+              if (saving) const LinearProgressIndicator(minHeight: 2),
               // 1. Primary setting: Node Mode
               AppSurfaceCard(
                 padding: const EdgeInsets.all(16),
@@ -347,7 +338,7 @@ class _NodeSettingsRouteState extends ConsumerState<NodeSettingsRoute> with Widg
                       ),
                     ),
                     const SizedBox(height: 10),
-                    NodeModeSelector(value: activeMode, enabled: !_saving, onChanged: _setNodeMode),
+                    NodeModeSelector(value: activeMode, enabled: !saving, onChanged: _setNodeMode),
                     const SizedBox(height: 12),
                     Text(
                       _modeDescription(activeMode),
@@ -380,7 +371,7 @@ class _NodeSettingsRouteState extends ConsumerState<NodeSettingsRoute> with Widg
                         key: const ValueKey("controller_settings"),
                         wakeWordEnabled: wakeWordEnabled,
                         modelsConfigured: status.modelsConfigured,
-                        enabled: !_saving,
+                        enabled: !saving,
                         onWakeWordChanged: _toggleWakeWord,
                         children: [
                           Material(
@@ -395,8 +386,8 @@ class _NodeSettingsRouteState extends ConsumerState<NodeSettingsRoute> with Widg
                                 overflow: TextOverflow.ellipsis,
                               ),
                               trailing: const Icon(Icons.edit_outlined, size: 18),
-                              enabled: !_saving,
-                              onTap: !_saving ? () => _editWakePhrase(wakePhrase) : null,
+                              enabled: !saving,
+                              onTap: !saving ? () => _editWakePhrase(wakePhrase) : null,
                             ),
                           ),
                           if (AndroidOverlay.isSupported) ...[
@@ -441,7 +432,7 @@ class _NodeSettingsRouteState extends ConsumerState<NodeSettingsRoute> with Widg
                                 "Show a draggable floating pill over other apps while wake word is enabled.",
                               ),
                               value: liveOverlayEnabled,
-                              onChanged: !_saving ? _setLiveOverlayEnabled : null,
+                              onChanged: !saving ? _setLiveOverlayEnabled : null,
                             ),
                             if (!_overlayGranted)
                               ListTile(
@@ -472,7 +463,7 @@ class _NodeSettingsRouteState extends ConsumerState<NodeSettingsRoute> with Widg
                               "Advertise this node on the local network so paired Controllers can find it.",
                             ),
                             value: isDiscoverable,
-                            onChanged: !_saving ? _setDiscoverable : null,
+                            onChanged: !saving ? _setDiscoverable : null,
                           ),
                           if (AndroidFgs.isSupported) ...[
                             Divider(
@@ -487,7 +478,7 @@ class _NodeSettingsRouteState extends ConsumerState<NodeSettingsRoute> with Widg
                                 "Keep listening for paired Controllers in a foreground service with a quick Halt action.",
                               ),
                               value: _fgsRunning,
-                              onChanged: !_saving
+                              onChanged: !saving
                                   ? (enabled) => _setBackgroundListener(
                                       enabled,
                                       isDiscoverable: isDiscoverable,
@@ -499,12 +490,12 @@ class _NodeSettingsRouteState extends ConsumerState<NodeSettingsRoute> with Widg
                       ),
               ),
 
-              if (_statusMessage != null) ...[
+              if (statusMessage != null) ...[
                 const SizedBox(height: 16),
                 _StatusBanner(
-                  message: _statusMessage!,
-                  isError: _isError,
-                  onDismiss: () => setState(() => _statusMessage = null),
+                  message: statusMessage,
+                  isError: isError,
+                  onDismiss: () => ref.read(nodeSettingsSaveProvider.notifier).clearStatus(),
                 ),
               ],
             ],

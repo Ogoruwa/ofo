@@ -323,7 +323,7 @@ class OfoNodeForegroundService : Service() {
         return builder
             .setContentTitle("Ọfọ local control active")
             .setContentText(contentText)
-            .setSmallIcon(applicationInfo.icon)
+            .setSmallIcon(R.drawable.ic_stat_ofo)
             .setContentIntent(openAppPending)
             .setOngoing(true)
             .addAction(haltAction)

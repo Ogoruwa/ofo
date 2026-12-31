@@ -62,6 +62,8 @@ pub trait VoiceCaptureHook: Send + Sync {
         voice: Arc<tokio::sync::Mutex<VoiceController>>,
     ) -> Result<(), String>;
     fn stop(&self, conn_id: u64);
+    /// Stops any active capture immediately (used by the timeout watchdog and shutdown).
+    fn stop_any(&self) {}
 }
 
 /// Optional host wake-word (KWS) hook attached to `control.sock` (desktop `ofod`).
@@ -111,7 +113,115 @@ pub enum VoiceControlEvent {
     Standby {
         paused: bool,
     },
+    /// Active capture expired after `max_capture_duration_ms` without STT processing.
+    TimedOut,
     Lifecycle(VoiceLifecycleEvent),
+}
+
+fn format_preview_message(outcome: &PipelineOutcome, message: &str) -> String {
+    if message.starts_with("Target: ") {
+        return message.to_owned();
+    }
+    let target = match outcome {
+        PipelineOutcome::Ready(resolved) => Some(&resolved.target),
+        PipelineOutcome::NeedsConfirmation { target, .. } => Some(target),
+        PipelineOutcome::ConfirmationDecision { target, .. } => Some(target),
+        PipelineOutcome::Cancel { target } => target.as_ref(),
+        _ => None,
+    };
+    match target {
+        Some(t) => {
+            let label = match t {
+                ofo_controller::TargetRef::Node(n) if n.is_self => "local".to_owned(),
+                other => other.display_label().to_owned(),
+            };
+            format!("Target: {label}\n{message}")
+        }
+        None => message.to_owned(),
+    }
+}
+
+/// Builds the live [`PeerDirectory`] for a Controller/Dual node from `controller.db`,
+/// registering each peer's 4-word code name and short ID as aliases.
+pub fn build_peer_directory(node: &crate::OfoNode) -> PeerDirectory {
+    let self_id = *node.identity().node_id();
+    let mut dir = PeerDirectory::new(
+        self_id,
+        node.identity().display_id(),
+        !node.mode().has_target(),
+    );
+    if let Some(cdb) = node.controller_db()
+        && let Ok(peers) = cdb.list_peers(false)
+    {
+        for p in peers {
+            let phrase = crate::display::node_id_phrase(&p.node_id);
+            let display_name = if p.name.trim().is_empty() {
+                phrase.clone()
+            } else {
+                p.name
+            };
+            let info = ofo_controller::PeerInfo::new(p.node_id, display_name)
+                .with_aliases(vec![phrase, crate::display::short_node_id(&p.display_id)]);
+            dir.upsert_peer(info);
+        }
+    }
+    dir
+}
+
+/// Collects deterministic hotword phrases from built-in catalog templates, this node's
+/// display ID, paired peer names, and local aliases.
+pub fn collect_hotword_phrases(node: &crate::OfoNode) -> Vec<String> {
+    let mut phrases: Vec<String> = Vec::new();
+    for cap in ofo_catalog::BUILTIN_CAPABILITIES {
+        for tmpl in cap.utterance_templates {
+            if !tmpl.contains('{') {
+                phrases.push((*tmpl).to_owned());
+            }
+        }
+    }
+    phrases.push(node.identity().display_id().to_owned());
+    if let Some(cdb) = node.controller_db() {
+        if let Ok(peers) = cdb.list_peers(false) {
+            for peer in peers {
+                if !peer.name.trim().is_empty() {
+                    phrases.push(peer.name);
+                }
+            }
+        }
+        if let Ok(aliases) = cdb.list_aliases() {
+            for alias in aliases {
+                if !alias.alias.trim().is_empty() {
+                    phrases.push(alias.alias);
+                }
+            }
+        }
+    }
+    phrases
+}
+
+/// Logs a privacy-safe stage code (never transcripts) when STT returns no hypotheses or fails,
+/// and returns the user-facing **Command receipt** message to display.
+pub fn classify_stt_failure<T>(
+    res: &Result<Vec<T>, String>,
+    vad_ms: u64,
+    stt_ms: u64,
+) -> Option<&'static str> {
+    match res {
+        Ok(h) if !h.is_empty() => None,
+        Ok(_) => {
+            eprintln!("ofo-voice: stt returned no hypotheses (vad_ms={vad_ms}, stt_ms={stt_ms})");
+            Some("No speech detected. Try again or type a command.")
+        }
+        Err(err) => {
+            let code = if err == "STT mutex poisoned" {
+                "stt_mutex_poisoned"
+            } else {
+                "stt_transcribe_failed"
+            };
+            eprintln!("ofo-voice: stt failed (code={code}, vad_ms={vad_ms}, stt_ms={stt_ms})");
+            Some("Speech recognition failed. Try again or type a command.")
+        }
+    }
 }
 
 /// Ephemeral in-memory **Command receipt** sent **only** to the UI session that
@@ -318,11 +428,9 @@ impl VoiceController {
                 expired.cancel_flag.store(true, Ordering::SeqCst);
                 expired.wipe();
             }
-            self.emit_public(VoiceControlEvent::Lifecycle(
-                VoiceLifecycleEvent::ListeningEnded {
-                    timing: VoiceTimingTelemetry::default(),
-                },
-            ));
+            // Emit TimedOut directly instead of ListeningEnded so UIs never flash "Processing"
+            // when buffered audio was wiped without running STT.
+            self.emit_public(VoiceControlEvent::TimedOut);
             self.emit_public(VoiceControlEvent::Lifecycle(
                 VoiceLifecycleEvent::Completed {
                     timing: VoiceTimingTelemetry::default(),
@@ -613,10 +721,11 @@ impl VoiceController {
 
         // Ephemeral preview goes strictly to the session that started the capture.
         if let Some(tx) = self.session_previews.get(&drained.owner_conn_id) {
+            let dispatched_message = format_preview_message(&output.outcome, &output.message);
             let _ = tx.try_send(HeardDispatchedPreview {
                 surface_id: drained.surface_id.clone(),
                 heard_text,
-                dispatched_message: output.message.clone(),
+                dispatched_message,
                 confidence: top_confidence,
                 hypothesis_gate: Some(hypothesis_gate),
                 speaker_gate: Some(speaker_gate),

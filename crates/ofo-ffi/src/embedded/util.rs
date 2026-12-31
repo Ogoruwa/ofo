@@ -2,7 +2,8 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use libofo_node::{HeardDispatchedPreview, StoredAuditEntry, VoiceControlEvent, format_peer_label};
+pub(crate) use libofo_node::peer_label_or_short;
+use libofo_node::{HeardDispatchedPreview, StoredAuditEntry, VoiceControlEvent};
 use ofo_catalog::Tier;
 use ofo_controller::ResolvedCommand;
 use ofo_voice::VoiceLifecycleEvent;
@@ -16,10 +17,6 @@ pub(crate) fn now_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
-}
-
-pub(crate) fn peer_label_or_short(name: &str, display_id: &str) -> String {
-    format_peer_label(name, display_id)
 }
 
 pub(crate) fn empty_pairing_status(message: &str) -> PairingStatusDto {
@@ -106,6 +103,16 @@ pub(crate) fn voice_public_event_dto(event: VoiceControlEvent) -> VoicePublicEve
             stt_ms: None,
             total_ms: None,
             succeeded: None,
+        },
+        VoiceControlEvent::TimedOut => VoicePublicEventDto {
+            kind: "timed_out".into(),
+            active: None,
+            target_tier: None,
+            hypothesis_count: None,
+            vad_ms: None,
+            stt_ms: None,
+            total_ms: None,
+            succeeded: Some(false),
         },
         VoiceControlEvent::Lifecycle(lifecycle) => match lifecycle {
             VoiceLifecycleEvent::WakeDetected => VoicePublicEventDto {
