@@ -133,17 +133,17 @@ class _QuickActionsRouteState extends ConsumerState<QuickActionsRoute> {
     return AppPageScaffold(
       title: "Quick Actions",
       actions: [
-        TextButton.icon(
+        IconButton(
           key: const Key("quick_action_groups_button"),
+          tooltip: "Groups",
           onPressed: _showGroupsSheet,
-          icon: const Icon(Icons.group_outlined, size: 18),
-          label: const Text("Groups"),
+          icon: const Icon(Icons.group_outlined),
         ),
-        TextButton.icon(
+        IconButton(
           key: const Key("quick_action_add_button"),
+          tooltip: "Create",
           onPressed: _showPinSheet,
-          icon: const Icon(Icons.add_rounded, size: 18),
-          label: const Text("Create"),
+          icon: const Icon(Icons.add_rounded),
         ),
       ],
       body: ListView(
@@ -660,10 +660,7 @@ class _PinQuickActionSheetState extends ConsumerState<_PinQuickActionSheet> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final peers = ref
-        .watch(peersProvider)
-        .where((p) => p.status != NodeStatus.offline)
-        .toList(growable: false);
+    final peers = ref.watch(peersProvider);
     final groups = ref.watch(quickActionGroupsProvider);
     final commandOptions = [for (final p in peers) p.name];
     final groupOptions = [for (final g in groups) g.name];
@@ -729,19 +726,30 @@ class _PinQuickActionSheetState extends ConsumerState<_PinQuickActionSheet> {
             }),
           ),
           const SizedBox(height: 12),
-          if (_kind == QuickActionKind.command && commandOptions.isNotEmpty)
-            DropdownButtonFormField<String>(
-              key: const Key("quick_action_target_dropdown"),
-              initialValue: effectiveSelection,
-              decoration: const InputDecoration(
-                labelText: "Target peer",
-                border: OutlineInputBorder(),
-              ),
-              items: [
-                for (final name in commandOptions) DropdownMenuItem(value: name, child: Text(name)),
-              ],
-              onChanged: (v) => setState(() => _selectedTarget = v),
-            )
+          if (_kind == QuickActionKind.command)
+            if (commandOptions.isEmpty)
+              Text(
+                "No paired peers yet. Pair a Target or Dual device first.",
+                style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+              )
+            else
+              DropdownButtonFormField<String>(
+                key: const Key("quick_action_target_dropdown"),
+                initialValue: effectiveSelection,
+                isExpanded: true,
+                decoration: const InputDecoration(
+                  labelText: "Target peer",
+                  border: OutlineInputBorder(),
+                ),
+                items: [
+                  for (final name in commandOptions)
+                    DropdownMenuItem(
+                      value: name,
+                      child: Text(name, overflow: TextOverflow.ellipsis),
+                    ),
+                ],
+                onChanged: (v) => setState(() => _selectedTarget = v),
+              )
           else if (_kind == QuickActionKind.batch) ...[
             if (groupOptions.isNotEmpty)
               DropdownButtonFormField<String>(

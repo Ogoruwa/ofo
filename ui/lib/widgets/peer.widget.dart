@@ -14,6 +14,8 @@ import "package:ofo_ozi/providers/peer.provider.dart";
 import "package:ofo_ozi/routes.dart";
 import "package:ofo_ozi/theme/theme.dart";
 import "package:ofo_ozi/utilities/sound_cues.dart";
+import "package:ofo_ozi/utilities/app_feedback.dart";
+import "package:ofo_ozi/widgets/add_grant_sheet.widget.dart";
 import "package:ofo_ozi/widgets/app_primitives.dart";
 import "package:ofo_ozi/widgets/capabilities_browser.widget.dart";
 import "package:ofo_ozi/widgets/high_stakes_sheets.dart";
@@ -136,9 +138,9 @@ class PeerNodeCard extends StatelessWidget {
     final scheme = theme.colorScheme;
 
     final (statusTone, statusIcon) = switch (peer.status) {
-      NodeStatus.online => (AppTone.cool, Icons.radio_button_checked_rounded),
+      NodeStatus.online => (AppTone.green, Icons.radio_button_checked_rounded),
       NodeStatus.idle => (AppTone.neutral, Icons.radio_button_unchecked_rounded),
-      NodeStatus.offline => (AppTone.neutral, Icons.remove_circle_outline_rounded),
+      NodeStatus.offline => (AppTone.amber, Icons.remove_circle_outline_rounded),
     };
     final statusColor = appToneColor(context, statusTone);
 
@@ -192,7 +194,7 @@ class PeerNodeCard extends StatelessWidget {
                     const SizedBox(width: 6),
                     Expanded(
                       child: Text(
-                        "${peer.status.label} · ${peer.platform} · ${peer.lastSeenLabel}",
+                        "${peer.status.label} · ${peer.lastSeenLabel} · ${peer.platform}",
                         style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
@@ -305,7 +307,19 @@ class PeerNodeDetailSheet extends ConsumerWidget {
               tooltip: "Add grant",
               icon: const Icon(Icons.policy_outlined, size: 22),
               visualDensity: VisualDensity.compact,
-              onPressed: () => context.pop(PeerNodeSheetAction.addPolicy),
+              onPressed: () async {
+                final result = await openAddGrantSheet(
+                  context,
+                  ref,
+                  initialControllerId: peer.nodeId,
+                );
+                if (result == null || !context.mounted) return;
+                final count = result.entries.length;
+                final msg = count == 1
+                    ? "Grant added: ${result.entries.first.capability}"
+                    : "Added $count grants${result.label.isNotEmpty ? " (${result.label})" : ""}";
+                AppFeedback.showSuccess(context, msg);
+              },
             ),
         ],
       ),

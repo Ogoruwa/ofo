@@ -10,6 +10,7 @@ import "package:path_provider/path_provider.dart";
 import "package:flutter_riverpod/flutter_riverpod.dart";
 
 import "package:ofo_ozi/generated/bridge/api.dart";
+import "package:ofo_ozi/platform/local_auth.dart";
 import "package:ofo_ozi/providers/bridge.provider.dart";
 import "package:ofo_ozi/providers/node.provider.dart";
 import "package:ofo_ozi/providers/userconfig.provider.dart";
@@ -66,8 +67,12 @@ class _AdvancedSettingsRouteState extends ConsumerState<AdvancedSettingsRoute> {
   }
 
   Future<void> _saveNodeSetting(String name, int value) async {
+    final bridge = ref.read(ofoBridgeProvider);
     try {
-      final updated = await ref.read(ofoBridgeProvider).setSetting(name: name, value: value);
+      final updated = await LocalAuthPlatform.runWithUnlock(
+        bridge,
+        () => bridge.setSetting(name: name, value: value),
+      );
       if (!mounted) return;
       setState(() {
         _nodeSettings = updated;
@@ -76,7 +81,9 @@ class _AdvancedSettingsRouteState extends ConsumerState<AdvancedSettingsRoute> {
     } catch (error) {
       if (!mounted) return;
       setState(() => _pendingSettingValues.remove(name));
-      AppFeedback.showError(context, "Could not update $name: $error");
+      if (!LocalAuthPlatform.needsUnlock(error)) {
+        AppFeedback.showError(context, "Could not update $name: $error");
+      }
     }
   }
 
@@ -86,6 +93,7 @@ class _AdvancedSettingsRouteState extends ConsumerState<AdvancedSettingsRoute> {
       "session_idle_timeout_ms" => "Session idle timeout",
       "keepalive_interval_ms" => "Keepalive interval",
       "kill_ack_timeout_ms" => "Kill acknowledgement timeout",
+      "peer_probe_interval_secs" => "Peer probe interval",
       "voice_num_threads" => "Voice model threads (applies on reload)",
       "require_auth_for_local_halt" => "Require local authentication for Halt",
       _ => name,
@@ -99,7 +107,23 @@ class _AdvancedSettingsRouteState extends ConsumerState<AdvancedSettingsRoute> {
     if (name.endsWith("_ms")) {
       return value >= 1000 && value % 1000 == 0 ? "${value ~/ 1000} s" : "$value ms";
     }
+    if (name.endsWith("_secs")) {
+      return "$value s";
+    }
     return "$value";
+  }
+
+  List<SettingDto> get _orderedNodeSettings {
+    final bools = <SettingDto>[];
+    final others = <SettingDto>[];
+    for (final s in _nodeSettings) {
+      if (s.min == 0 && s.max == 1) {
+        bools.add(s);
+      } else {
+        others.add(s);
+      }
+    }
+    return [...bools, ...others];
   }
 
   Future<void> _resetNodeSettingsToDefaults() async {
@@ -388,63 +412,79 @@ class _AdvancedSettingsRouteState extends ConsumerState<AdvancedSettingsRoute> {
                 key: const Key("advanced_node_limits_card"),
                 padding: const EdgeInsets.all(16),
                 borderRadius: BorderRadius.circular(16),
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(minHeight: 220),
-                  child: !status.running
-                      ? Text(
-                          "Start the node to adjust session and timeout limits.",
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: scheme.onSurfaceVariant,
-                          ),
-                        )
-                      : _loadingSettings
-                      ? const Center(
-                          child: Padding(
-                            padding: EdgeInsets.symmetric(vertical: 12),
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          ),
-                        )
-                      : _settingsError != null
-                      ? Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              _settingsError!,
-                              style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurface),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Expanded(
+                          child: Text(
+                            "Resource and timing limits saved locally on this node. Security TTLs and rate limits cannot be edited here.",
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: scheme.onSurfaceVariant,
                             ),
-                            const SizedBox(height: 8),
-                            OutlinedButton(
-                              onPressed: _loadNodeSettings,
-                              child: const Text("Retry"),
-                            ),
-                          ],
-                        )
-                      : Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Expanded(
-                                  child: Text(
-                                    "Resource and timing limits saved locally on this node. Security TTLs and rate limits cannot be edited here.",
-                                    style: theme.textTheme.bodySmall?.copyWith(
-                                      color: scheme.onSurfaceVariant,
-                                    ),
+                          ),
+                        ),
+                        IconButton(
+                          key: const Key("reset_node_limits_button"),
+                          tooltip: "Reset to defaults",
+                          visualDensity: VisualDensity.compact,
+                          icon: const Icon(Icons.restart_alt_rounded, size: 20),
+                          onPressed:
+                              status.running &&
+                                  !_loadingSettings &&
+                                  _nodeSettings.any((s) => s.value != s.defaultValue)
+                              ? _resetNodeSettingsToDefaults
+                              : null,
+                        ),
+                      ],
+                    ),
+                    AnimatedSize(
+                      duration: const Duration(milliseconds: 180),
+                      curve: Curves.easeOutCubic,
+                      alignment: Alignment.topCenter,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 520),
+                        child: !status.running
+                            ? Padding(
+                                padding: const EdgeInsets.only(top: 16),
+                                child: Text(
+                                  "Start the node to adjust session and timeout limits.",
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: scheme.onSurfaceVariant,
                                   ),
                                 ),
-                                IconButton(
-                                  key: const Key("reset_node_limits_button"),
-                                  tooltip: "Reset to defaults",
-                                  visualDensity: VisualDensity.compact,
-                                  icon: const Icon(Icons.restart_alt_rounded, size: 20),
-                                  onPressed: _nodeSettings.any((s) => s.value != s.defaultValue)
-                                      ? _resetNodeSettingsToDefaults
-                                      : null,
+                              )
+                            : _loadingSettings
+                            ? const SizedBox(
+                                height: 520,
+                                child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+                              )
+                            : _settingsError != null
+                            ? Padding(
+                                padding: const EdgeInsets.only(top: 16),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      _settingsError!,
+                                      style: theme.textTheme.bodySmall?.copyWith(
+                                        color: scheme.onSurface,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 8),
+                                    OutlinedButton(
+                                      onPressed: _loadNodeSettings,
+                                      child: const Text("Retry"),
+                                    ),
+                                  ],
                                 ),
-                              ],
-                            ),
-                            for (final setting in _nodeSettings) ...[
+                              )
+                            : Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  for (final setting in _orderedNodeSettings) ...[
                               const SizedBox(height: 16),
                               if (setting.min == 0 && setting.max == 1)
                                 SwitchListTile(
@@ -507,11 +547,14 @@ class _AdvancedSettingsRouteState extends ConsumerState<AdvancedSettingsRoute> {
                                   },
                                   onChangeEnd: (next) =>
                                       _saveNodeSetting(setting.name, next.round()),
-                                ),
+                                  ),
+                                ],
                               ],
                             ],
-                          ],
-                        ),
+                          ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
               const SizedBox(height: 32),

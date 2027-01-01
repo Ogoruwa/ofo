@@ -189,7 +189,8 @@ class NodeStatusCard extends StatelessWidget {
       lanActive: lanActive,
       bleActive: bleDiscoveryActive && !disconnected,
     );
-    final role = _modeLabel(nodeStatus.mode);
+    final rawRole = _modeLabel(nodeStatus.mode);
+    final role = rawRole.isEmpty ? "" : "$rawRole node";
     final hasId = id.isNotEmpty;
     final hasRole = role.isNotEmpty;
     final dotColor = switch (presence) {
@@ -924,6 +925,7 @@ class HomeVoiceDock extends StatelessWidget {
 class HomeCommandComposer extends StatelessWidget {
   final TextEditingController controller;
   final VoicePreviewDto? preview;
+  final bool submitting;
   final VoidCallback onDismissPreview;
   final VoidCallback onSubmit;
   final VoidCallback onClose;
@@ -932,6 +934,7 @@ class HomeCommandComposer extends StatelessWidget {
     super.key,
     required this.controller,
     required this.preview,
+    this.submitting = false,
     required this.onDismissPreview,
     required this.onSubmit,
     required this.onClose,
@@ -1009,10 +1012,19 @@ class HomeCommandComposer extends StatelessWidget {
                       ),
                       IconButton(
                         key: const Key("typed_command_send"),
-                        onPressed: onSubmit,
-                        tooltip: "Send command",
+                        onPressed: submitting ? null : onSubmit,
+                        tooltip: submitting ? "Sending…" : "Send command",
                         constraints: const BoxConstraints.tightFor(width: 48, height: 48),
-                        icon: Icon(Icons.arrow_upward_rounded, color: scheme.primary),
+                        icon: submitting
+                            ? SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: scheme.primary,
+                                ),
+                              )
+                            : Icon(Icons.arrow_upward_rounded, color: scheme.primary),
                       ),
                     ],
                   ),

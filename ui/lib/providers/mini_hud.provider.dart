@@ -5,6 +5,8 @@ import "package:flutter_riverpod/flutter_riverpod.dart";
 import "package:ofo_ozi/generated/bridge/api.dart";
 import "package:ofo_ozi/platform/local_notifications.dart";
 import "package:ofo_ozi/providers/bridge.provider.dart";
+import "package:ofo_ozi/providers/node.provider.dart";
+import "package:ofo_ozi/utilities/app_logger.dart";
 import "package:ofo_ozi/utilities/sound_cues.dart";
 
 /// Dedicated `InteractionSession` surface ID for the floating Desktop Mini-HUD.
@@ -42,15 +44,28 @@ class MiniHudNotifier extends Notifier<MiniHudState> {
 
   @override
   MiniHudState build() {
-    final bridge = ref.watch(ofoBridgeProvider);
+    final running = ref.watch(nodeStatusProvider.select((s) => s.running));
     _subscription?.cancel();
-    _subscription = bridge.voiceSubscribePreview(surfaceId: miniHudSurfaceId).listen((preview) {
-      if (preview.surfaceId == miniHudSurfaceId) {
-        state = state.copyWith(preview: preview);
-      }
-    });
+    _subscription = null;
+    if (!running) {
+      return const MiniHudState();
+    }
+    final bridge = ref.watch(ofoBridgeProvider);
+    _subscription = bridge
+        .voiceSubscribePreview(surfaceId: miniHudSurfaceId)
+        .listen(
+          (preview) {
+            if (preview.surfaceId == miniHudSurfaceId) {
+              state = state.copyWith(preview: preview);
+            }
+          },
+          onError: (Object error, StackTrace stack) {
+            AppLogger.error("mini_hud.preview.stream", error, stack);
+          },
+        );
     ref.onDispose(() {
       _subscription?.cancel();
+      _subscription = null;
       unawaited(bridge.voiceUnsubscribePreview(surfaceId: miniHudSurfaceId));
     });
     return const MiniHudState();

@@ -294,14 +294,14 @@ class UnixSocketOfoBridge implements OfoBridge {
     }());
 
     // Subscribe to public/preview events on this single owning connection.
-    await _sendVoiceCommand("voice.subscribe");
+    await _sendControlCommand("voice.subscribe");
     return socket;
   }
 
-  Future<_DecodedResult> _sendVoiceCommand(
+  Future<_DecodedResult> _sendSocketCommand(
     String capability, {
     List<_IpcArg> args = const [],
-    Duration timeout = const Duration(seconds: 5),
+    required Duration timeout,
   }) async {
     final socket = await _ensureVoiceSocket();
     final reqId = _randomId16();
@@ -323,6 +323,22 @@ class UnixSocketOfoBridge implements OfoBridge {
       _pendingVoiceReplies.remove(reqKey);
     }
   }
+
+  /// Sends a user-initiated command over the voice socket (default 65 s timeout to cover
+  /// long-running Target actions such as `device.ring`).
+  Future<_DecodedResult> _sendUserCommand(
+    String capability, {
+    List<_IpcArg> args = const [],
+    Duration timeout = const Duration(seconds: 65),
+  }) => _sendSocketCommand(capability, args: args, timeout: timeout);
+
+  /// Sends a lightweight voice control/lifecycle operation over the voice socket
+  /// (default 10 s timeout).
+  Future<_DecodedResult> _sendControlCommand(
+    String capability, {
+    List<_IpcArg> args = const [],
+    Duration timeout = const Duration(seconds: 10),
+  }) => _sendSocketCommand(capability, args: args, timeout: timeout);
 
   void _handleVoiceEvent(_DecodedEvent ev) {
     final map = ev.argMap;
@@ -472,6 +488,7 @@ class UnixSocketOfoBridge implements OfoBridge {
         args: [_IpcArg.strArg("surface_id", surfaceId), _IpcArg.strArg("text", text.trim())],
       ),
       label: "submitCommandText",
+      timeout: const Duration(seconds: 65),
     );
     final confirm = frame.confirmationRequest;
     if (confirm != null) {
@@ -523,7 +540,7 @@ class UnixSocketOfoBridge implements OfoBridge {
     required bool wakeWordTriggered,
     required bool pushToTalk,
   }) async {
-    final res = await _sendVoiceCommand(
+    final res = await _sendUserCommand(
       "voice.confirm",
       args: [
         _IpcArg.strArg("challenge_id", challengeId),
@@ -579,7 +596,7 @@ class UnixSocketOfoBridge implements OfoBridge {
   @override
   Future<VoiceSessionDto> voiceStart({required String surfaceId}) async {
     _lastSurfaceId = surfaceId;
-    final res = await _sendVoiceCommand(
+    final res = await _sendControlCommand(
       "voice.start",
       args: [_IpcArg.strArg("surface_id", surfaceId)],
     );
@@ -592,7 +609,7 @@ class UnixSocketOfoBridge implements OfoBridge {
 
   @override
   Future<VoiceSessionDto> voiceStop() async {
-    final res = await _sendVoiceCommand("voice.stop");
+    final res = await _sendControlCommand("voice.stop");
     return VoiceSessionDto(
       surfaceId: "",
       micActive: res.argMap.boolVal("mic_active") ?? false,
@@ -602,7 +619,7 @@ class UnixSocketOfoBridge implements OfoBridge {
 
   @override
   Future<VoiceSessionDto> voiceCancel() async {
-    final res = await _sendVoiceCommand("voice.cancel");
+    final res = await _sendControlCommand("voice.cancel");
     return VoiceSessionDto(
       surfaceId: "",
       micActive: res.argMap.boolVal("mic_active") ?? false,
@@ -612,15 +629,16 @@ class UnixSocketOfoBridge implements OfoBridge {
 
   @override
   Future<bool> voiceSetPaused({required bool paused}) async {
-    final res = await _sendVoiceCommand(paused ? "voice.pause" : "voice.resume");
+    final res = await _sendControlCommand(paused ? "voice.pause" : "voice.resume");
     return res.argMap.boolVal("paused") ?? paused;
   }
 
   @override
   Future<bool> voiceSetWakeWord({required bool enabled, String wakePhrase = ""}) async {
-    final res = await _sendVoiceCommand(
+    final res = await _sendControlCommand(
       "voice.set_wake_word",
       args: [_IpcArg.boolArg("enabled", enabled), _IpcArg.strArg("wake_phrase", wakePhrase)],
+      timeout: const Duration(seconds: 30),
     );
     return res.argMap.boolVal("enabled") ?? enabled;
   }
@@ -640,7 +658,7 @@ class UnixSocketOfoBridge implements OfoBridge {
   @override
   Future<void> voiceUnsubscribePreview({required String surfaceId}) async {
     if (_voiceSocket == null) return;
-    await _sendVoiceCommand("voice.unsubscribe", args: [_IpcArg.strArg("surface_id", surfaceId)]);
+    await _sendControlCommand("voice.unsubscribe", args: [_IpcArg.strArg("surface_id", surfaceId)]);
   }
 
   @override

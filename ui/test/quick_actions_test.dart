@@ -6,8 +6,10 @@ import "package:shared_preferences/shared_preferences.dart";
 
 import "package:ofo_ozi/bridge/stub_bridge.dart";
 import "package:ofo_ozi/generated/bridge/api.dart";
+import "package:ofo_ozi/models/node.model.dart";
 import "package:ofo_ozi/models/quick_action.model.dart";
 import "package:ofo_ozi/providers/bridge.provider.dart";
+import "package:ofo_ozi/providers/peer.provider.dart";
 import "package:ofo_ozi/providers/quick_actions.provider.dart";
 import "package:ofo_ozi/providers/userconfig.provider.dart";
 import "package:ofo_ozi/routes/quick_actions.route.dart";
@@ -67,24 +69,6 @@ class _ConfirmingStubBridge extends StubOfoBridge {
   }
 }
 
-Widget _app(StubOfoBridge bridge, Widget home) {
-  final router = GoRouter(
-    routes: [GoRoute(path: "/", builder: (_, _) => home)],
-  );
-  return ProviderScope(
-    overrides: [
-      ofoBridgeProvider.overrideWithValue(bridge),
-      sharedPreferencesProvider.overrideWithValue(_FakeSharedPreferencesAsync()),
-    ],
-    child: MaterialApp.router(
-      theme: AppTheme.buildTheme(appDarkColorScheme),
-      darkTheme: AppTheme.buildTheme(appDarkColorScheme),
-      themeMode: ThemeMode.dark,
-      routerConfig: router,
-    ),
-  );
-}
-
 void main() {
   testWidgets("pinning, running with isolated surfaceId, and unpinning a Quick Action", (
     tester,
@@ -92,7 +76,23 @@ void main() {
     final bridge = StubOfoBridge.dual();
     addTearDown(bridge.dispose);
 
-    await tester.pumpWidget(_app(bridge, const QuickActionsRoute()));
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          ofoBridgeProvider.overrideWithValue(bridge),
+          sharedPreferencesProvider.overrideWithValue(_FakeSharedPreferencesAsync()),
+          peersProvider.overrideWith(_OfficeLaptopPeersNotifier.new),
+        ],
+        child: MaterialApp.router(
+          theme: AppTheme.buildTheme(appDarkColorScheme),
+          darkTheme: AppTheme.buildTheme(appDarkColorScheme),
+          themeMode: ThemeMode.dark,
+          routerConfig: GoRouter(
+            routes: [GoRoute(path: "/", builder: (_, _) => const QuickActionsRoute())],
+          ),
+        ),
+      ),
+    );
     await tester.pumpAndSettle();
 
     expect(find.text("Created Quick Actions appear here."), findsOneWidget);
@@ -105,7 +105,10 @@ void main() {
       find.byKey(const Key("quick_action_command_field")),
       "mute office-laptop",
     );
-    await tester.enterText(find.byKey(const Key("quick_action_target_field")), "office-laptop");
+    await tester.tap(find.byKey(const Key("quick_action_target_dropdown")));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text("office-laptop").last);
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key("quick_action_save_button")));
     await tester.pumpAndSettle();
 
@@ -187,10 +190,42 @@ void main() {
     final bridge = StubOfoBridge.targetOnly();
     addTearDown(bridge.dispose);
 
-    await tester.pumpWidget(_app(bridge, const QuickActionsRoute()));
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          ofoBridgeProvider.overrideWithValue(bridge),
+          sharedPreferencesProvider.overrideWithValue(_FakeSharedPreferencesAsync()),
+          peersProvider.overrideWith(_OfficeLaptopPeersNotifier.new),
+        ],
+        child: MaterialApp.router(
+          theme: AppTheme.buildTheme(appDarkColorScheme),
+          darkTheme: AppTheme.buildTheme(appDarkColorScheme),
+          themeMode: ThemeMode.dark,
+          routerConfig: GoRouter(
+            routes: [GoRoute(path: "/", builder: (_, _) => const QuickActionsRoute())],
+          ),
+        ),
+      ),
+    );
     await tester.pumpAndSettle();
 
     expect(find.text("Quick Actions require Controller mode."), findsOneWidget);
     expect(find.byKey(const Key("quick_action_add_button")), findsNothing);
   });
+}
+
+class _OfficeLaptopPeersNotifier extends PeerNodesNotifier {
+  @override
+  List<PeerNode> build() => const [
+    PeerNode(
+      nodeId: "node-office-laptop",
+      name: "office-laptop",
+      platform: "linux",
+      mode: NodeMode.dual,
+      status: NodeStatus.online,
+      isActiveTarget: false,
+      lastSeenLabel: "just now",
+      keyPrefix: "Kosi Nne Ofo Udo",
+    ),
+  ];
 }

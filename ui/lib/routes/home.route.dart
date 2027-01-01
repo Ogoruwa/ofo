@@ -1,6 +1,7 @@
 import "dart:async";
 import "dart:io";
 
+import "package:flutter/foundation.dart";
 import "package:flutter/material.dart";
 import "package:flutter/services.dart";
 import "package:go_router/go_router.dart";
@@ -44,6 +45,7 @@ class _HomeRouteState extends ConsumerState<HomeRoute> with SingleTickerProvider
   late final AnimationController _pulseController;
   final _commandController = TextEditingController();
   bool _showCommandBar = false;
+  bool _submittingCommand = false;
   bool _bleDiscoveryActive = false;
   bool _holdingSpeak = false;
   String? _lastSurfaceSyncKey;
@@ -187,9 +189,11 @@ class _HomeRouteState extends ConsumerState<HomeRoute> with SingleTickerProvider
     setState(() => _showCommandBar = true);
   }
 
-  Future<void> _submitTypedCommand() async {
+  Future<void> _submitCommandString() async {
+    if (_submittingCommand) return;
     final text = _commandController.text.trim();
     if (text.isEmpty) return;
+    setState(() => _submittingCommand = true);
     try {
       final outcome = await ref
           .read(ofoBridgeProvider)
@@ -214,13 +218,23 @@ class _HomeRouteState extends ConsumerState<HomeRoute> with SingleTickerProvider
           );
       _commandController.clear();
       FocusScope.of(context).unfocus();
-      setState(() => _showCommandBar = false);
+      setState(() {
+        _showCommandBar = false;
+        _submittingCommand = false;
+      });
       await _handleCommandOutcome(outcome);
     } catch (error, stack) {
-      AppLogger.error("home.submit_command", error, stack);
+      final detail = error.toString().trim();
+      final isUnrecognized = detail.toLowerCase().contains("command not recognized");
+      if (isUnrecognized) {
+        if (kDebugMode) {
+          AppLogger.info("home.submit_command", "Command not recognized.");
+        }
+      } else {
+        AppLogger.error("home.submit_command", error, stack);
+      }
       if (!mounted) return;
       const fallbackMsg = "Command could not be sent. Check the connection and try again.";
-      final detail = error.toString().trim();
       ref
           .read(voicePreviewProvider.notifier)
           .show(
@@ -232,7 +246,8 @@ class _HomeRouteState extends ConsumerState<HomeRoute> with SingleTickerProvider
               otpRequired: false,
             ),
           );
-      AppFeedback.showError(context, fallbackMsg);
+    } finally {
+      if (mounted) setState(() => _submittingCommand = false);
     }
   }
 
@@ -739,7 +754,7 @@ class _HomeRouteState extends ConsumerState<HomeRoute> with SingleTickerProvider
                     haltVisible: haltVisible,
                     cancelVisible: cancelVisible,
                     commandController: _commandController,
-                    onSubmitCommand: _submitTypedCommand,
+                    onSubmitCommand: _submitCommandString,
                     onTapSpeak: () => _handleSpeakTap(nodeStatus),
                     onLongPressStart: () => _handleLongPressStart(nodeStatus),
                     onLongPressEnd: _handleLongPressEnd,
@@ -773,8 +788,9 @@ class _HomeRouteState extends ConsumerState<HomeRoute> with SingleTickerProvider
                   child: HomeCommandComposer(
                     controller: _commandController,
                     preview: preview,
+                    submitting: _submittingCommand,
                     onDismissPreview: () => ref.read(voicePreviewProvider.notifier).dismiss(),
-                    onSubmit: _submitTypedCommand,
+                    onSubmit: _submitCommandString,
                     onClose: () {
                       FocusScope.of(context).unfocus();
                       setState(() => _showCommandBar = false);

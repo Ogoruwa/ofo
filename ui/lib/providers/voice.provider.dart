@@ -5,6 +5,7 @@ import "package:flutter_riverpod/flutter_riverpod.dart";
 import "package:ofo_ozi/generated/bridge/api.dart";
 import "package:ofo_ozi/platform/android_overlay.dart";
 import "package:ofo_ozi/providers/bridge.provider.dart";
+import "package:ofo_ozi/providers/node.provider.dart";
 import "package:ofo_ozi/utilities/app_logger.dart";
 import "package:ofo_ozi/widgets/command_receipt.widget.dart";
 
@@ -73,6 +74,10 @@ class VoiceState {
 /// Single shared stream of public voice events so capture state and warm standby stay in sync
 /// without opening duplicate bridge subscriptions.
 final voicePublicEventsProvider = StreamProvider<VoicePublicEventDto>((ref) {
+  final running = ref.watch(nodeStatusProvider.select((s) => s.running));
+  if (!running) {
+    return const Stream.empty();
+  }
   return ref.watch(ofoBridgeProvider).voiceSubscribePublic();
 });
 
@@ -223,6 +228,12 @@ class VoiceStateNotifier extends Notifier<VoiceState> {
         state = state.copyWith(capture: VoiceCaptureState.idle);
       }
     } catch (error, stack) {
+      final msg = error.toString().toLowerCase();
+      if (msg.contains("no active microphone capture")) {
+        if (!ref.mounted) return;
+        state = state.copyWith(capture: VoiceCaptureState.idle, clearIssue: true);
+        return;
+      }
       AppLogger.error("voice.stop", error, stack);
       if (!ref.mounted) return;
       _applyError(error);
@@ -316,21 +327,33 @@ class VoicePreviewNotifier extends Notifier<VoicePreviewDto?> {
 
   @override
   VoicePreviewDto? build() {
-    final bridge = ref.watch(ofoBridgeProvider);
+    final running = ref.watch(nodeStatusProvider.select((s) => s.running));
     _subscription?.cancel();
-    _subscription = bridge.voiceSubscribePreview(surfaceId: homeSurfaceId).listen((preview) {
-      _logIfError(preview);
-      state = preview;
-    });
+    _subscription = null;
+    if (!running) {
+      return null;
+    }
+    final bridge = ref.watch(ofoBridgeProvider);
+    _subscription = bridge
+        .voiceSubscribePreview(surfaceId: homeSurfaceId)
+        .listen(
+          (preview) {
+            _logIfError(preview);
+            state = preview;
+          },
+          onError: (Object error, StackTrace stack) {
+            AppLogger.error("voice.preview.stream", error, stack);
+          },
+        );
     ref.onDispose(() {
       _subscription?.cancel();
+      _subscription = null;
       unawaited(bridge.voiceUnsubscribePreview(surfaceId: homeSurfaceId));
     });
     return null;
   }
 
   void show(VoicePreviewDto preview) {
-    _logIfError(preview);
     state = preview;
   }
 

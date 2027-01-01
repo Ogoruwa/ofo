@@ -50,11 +50,15 @@ class _PeersRouteState extends ConsumerState<PeersRoute> {
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Text("Before you pair"),
-          content: const Text(
-            "• Both devices must be on the same local Wi-Fi network (no cloud relay).\n"
-            "• Keep the Add peer sheet open on the receiving device (in Target or Dual mode) to accept pairing requests.\n"
-            "• Nearby and Manual pairing require confirming a matching 6-digit code on both devices while unlocked (QR verifies directly).\n"
-            "• Pairing verifies identity only and grants zero permissions.",
+          content: const SingleChildScrollView(
+            child: Text(
+              "• Both devices must be on the same local Wi-Fi network (no cloud relay).\n"
+              "• Local authentication is required to begin pairing on the receiving device.\n"
+              "• Keep the Add peer sheet open on the receiving device (in Target or Dual mode) to accept pairing requests.\n"
+              "• Nearby and Manual pairing require confirming a matching 6-digit code on both devices while unlocked (QR verifies directly).\n"
+              "• Pairing verifies identity only and grants zero permissions.",
+              style: TextStyle(fontSize: 15, height: 1.55),
+            ),
           ),
           actions: [
             TextButton(onPressed: () => ctx.pop(false), child: const Text("Cancel")),

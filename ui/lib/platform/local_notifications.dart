@@ -42,7 +42,7 @@ class LocalNotificationsService {
     if (_initialized) return true;
 
     try {
-      const android = AndroidInitializationSettings("@drawable/ic_stat_ofo");
+      const android = AndroidInitializationSettings("ic_stat_ofo");
       const darwin = DarwinInitializationSettings(
         requestAlertPermission: false,
         requestBadgePermission: false,

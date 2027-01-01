@@ -125,7 +125,7 @@ void main() {
     final identifier = tester.widget<Text>(find.text("OF-7\u202691A2"));
     expect(identifier.style?.fontFamily, appMonoFontFamily);
     expect(find.text("Online, visible on LAN"), findsOneWidget);
-    expect(find.text("Dual"), findsOneWidget);
+    expect(find.text("Dual node"), findsOneWidget);
     expect(find.byType(AppStatusPill), findsNothing);
 
     // Cards: titles/subtexts, 2x2 placement, no arrows, no truncation.
@@ -214,6 +214,7 @@ void main() {
     expect(find.byKey(const Key("voice_cancel_button")), findsNothing);
     expect(find.byType(AlertDialog), findsNothing);
     expect(find.byType(BottomSheet), findsNothing);
+    await tester.pump(const Duration(seconds: 4));
   });
 
   testWidgets("ephemeral Command receipt appears above the speak button", (
@@ -434,6 +435,7 @@ void main() {
     await tester.pump();
     expect(copied, "7C4E-91A2");
     expect(find.text("Node ID copied."), findsOneWidget);
+    await tester.pump(const Duration(seconds: 4));
   });
 
   testWidgets("200% text scale at 360x640 scrolls content while the voice dock stays put", (

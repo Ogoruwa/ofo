@@ -64,14 +64,26 @@ class _PairingWindowSheetState extends ConsumerState<PairingWindowSheet> {
   void initState() {
     super.initState();
     final addr = widget.initialAddr?.trim();
-    final initFuture = (addr != null && addr.isNotEmpty)
-        ? (() {
-            _tab = _PairingTab.manual;
-            _manualAddrCtrl.text = addr;
-            _manualNameCtrl.text = widget.initialPeerName?.trim() ?? "";
-            return _joinManually();
-          })()
-        : _startQrWindow();
+    final initFuture = () async {
+      // Capture `lastPeerDisplayId` before opening/joining pairing so a fast completion
+      // cannot overwrite `_initialLastPeerId` on the first poll and suppress the notification.
+      try {
+        final baseline = await ref.read(ofoBridgeProvider).pairStatus();
+        if (mounted && !_capturedInitialLastPeer) {
+          _capturedInitialLastPeer = true;
+          _initialLastPeerId = baseline.lastPeerDisplayId;
+        }
+      } catch (_) {}
+      if (!mounted) return;
+      if (addr != null && addr.isNotEmpty) {
+        _tab = _PairingTab.manual;
+        _manualAddrCtrl.text = addr;
+        _manualNameCtrl.text = widget.initialPeerName?.trim() ?? "";
+        await _joinManually();
+      } else {
+        await _startQrWindow();
+      }
+    }();
     initFuture.whenComplete(() {
       if (mounted) _pairingInitialized = true;
     });
@@ -139,9 +151,10 @@ class _PairingWindowSheetState extends ConsumerState<PairingWindowSheet> {
         _closingOnSuccess = true;
         setState(() => _joining = false);
         await ref.read(peersProvider.notifier).refresh();
-        if (ref
+        final notifEnabled = ref
             .read(UserConfigProviders.notifications.notifier)
-            .isEnabled(NotificationEventType.newPeer)) {
+            .isEnabled(NotificationEventType.newPeer);
+        if (notifEnabled) {
           final peers = ref.read(peersProvider);
           final matched = peers
               .where((p) => p.nodeId == newPeerId || p.nodeId == _peerDisplayId)
@@ -388,7 +401,19 @@ class _PairingWindowSheetState extends ConsumerState<PairingWindowSheet> {
       final bridge = ref.read(ofoBridgeProvider);
       final peersNotifier = ref.read(peersProvider.notifier);
       await LocalAuthPlatform.runWithUnlock(bridge, () => bridge.pairConfirm(accepted: accepted));
-      if (accepted) _didConfirmSas = true;
+      if (!mounted) return;
+      if (accepted) {
+        // Keep the sheet open until `_pollPairingStatus` observes the final completed peer
+        // so the initiator refreshes `peersProvider` after the peer is persisted, not before.
+        setState(() {
+          _didConfirmSas = true;
+          _pendingSas = false;
+          _joining = true;
+          _confirming = false;
+        });
+        await _pollPairingStatus();
+        return;
+      }
       await peersNotifier.refresh();
       if (mounted) context.pop();
     } catch (e, stack) {
