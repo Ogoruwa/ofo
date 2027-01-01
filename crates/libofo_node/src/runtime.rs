@@ -534,6 +534,8 @@ pub trait DiscoveryObserver: Send + Sync {
     fn discovered_endpoints(&self) -> Vec<String> {
         Vec::new()
     }
+
+    fn on_discovery_key_rotated(&self, _new_key: zeroize::Zeroizing<[u8; 32]>) {}
 }
 
 /// Default no-op [`DiscoveryObserver`] when no LAN advertiser is attached.

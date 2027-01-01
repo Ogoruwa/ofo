@@ -11,6 +11,26 @@
       "output": "fbccb7c116bfeac217e3ad2f0ce0c51dca5bdb6158aee6888100d39433995f27"
     }
   ],
+  "discovery_tag": [
+    {
+      "canonical_label": "ofo-0123456789abcdef",
+      "discovery_key": "8888888888888888888888888888888888888888888888888888888888888888",
+      "raw_label": "ofo-0123456789abcdef",
+      "tag": "1d0bff9a9cd9bd3e"
+    },
+    {
+      "canonical_label": "ofo-0123456789abcdef",
+      "discovery_key": "8888888888888888888888888888888888888888888888888888888888888888",
+      "raw_label": "OFO-0123456789ABCDEF",
+      "tag": "1d0bff9a9cd9bd3e"
+    },
+    {
+      "canonical_label": "ofo-0123456789abcdef",
+      "discovery_key": "8888888888888888888888888888888888888888888888888888888888888888",
+      "raw_label": "OFO-0123456789AbCdEf._ofo._tcp.local.",
+      "tag": "1d0bff9a9cd9bd3e"
+    }
+  ],
   "generator": "snow 0.10.3, blake3 1.8.9",
   "ik_msg1_counter": 1798156800000,
   "node_id": [

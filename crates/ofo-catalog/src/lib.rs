@@ -7,6 +7,8 @@
 //! - [`PlatformSet`] uses a 1-byte bitmask (`O(1)` bitwise membership check).
 //! - Argument validation tracks seen/required slots in a single `u8` register bitmask.
 
+pub mod constants;
+
 use ofo_proto::{FILE_REF_LEN, pb};
 use thiserror::Error;
 
@@ -830,8 +832,11 @@ const ARGS_VOLUME_DELTA: &[ArgSpec] = &[ArgSpec::required(
 )];
 
 const ARGS_RING_SECONDS: &[ArgSpec] = &[ArgSpec::required(
-    "seconds",
-    ArgShape::Int { min: 1, max: 60 },
+    constants::DEVICE_RING_ARG_SECONDS,
+    ArgShape::Int {
+        min: constants::DEVICE_RING_FINISH_SENTINEL,
+        max: constants::DEVICE_RING_MAX_SECS,
+    },
 )];
 
 const ARGS_BRIGHTNESS_PERCENT: &[ArgSpec] = &[ArgSpec::required(
@@ -1025,12 +1030,17 @@ pub static BUILTIN_CAPABILITIES: [CapabilityDef; CapabilityId::COUNT] = [
         "Play an audible find-my-device ring for up to 60 seconds.",
         None,
         Tier::Reversible,
-        Tier::Reversible.default_timeout_ms(),
+        constants::DEVICE_RING_TIMEOUT_MS, // 60 s max ring + 5 s headroom (overrides Tier 1 15 s default)
         true,
         PlatformSet::LINUX_ANDROID,
         ExecutionPlane::UserSession,
         ARGS_RING_SECONDS,
-        &["ring device", "find device", "ring for {seconds} seconds"],
+        &[
+            "ring device",
+            "find device",
+            "ring once",
+            "ring for {seconds} seconds",
+        ],
     ),
     // 9: device.status
     CapabilityDef::new(
@@ -1402,9 +1412,11 @@ mod tests {
                 def.id
             );
 
-            // Only pkg.install overrides its tier default timeout (600,000 ms vs 60,000 ms).
+            // Only pkg.install (600 s) and device.ring (65 s) override their tier default timeouts.
             if def.cap_id == CapabilityId::PkgInstall {
                 assert_eq!(def.timeout_ms, 600_000);
+            } else if def.cap_id == CapabilityId::DeviceRing {
+                assert_eq!(def.timeout_ms, constants::DEVICE_RING_TIMEOUT_MS);
             } else {
                 assert_eq!(def.timeout_ms, def.tier.default_timeout_ms(), "{}", def.id);
             }

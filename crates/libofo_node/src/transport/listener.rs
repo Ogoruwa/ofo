@@ -18,7 +18,6 @@ use crate::runtime::{CommandContext, NodeRuntime};
 use crate::transport::config::{
     BoundPortInfo, HANDSHAKE_TIMEOUT_MS, IpHandshakeRateLimiter, bind_target_tcp_listener,
 };
-use crate::transport::discovery::resolve_advertisable_lan_addrs;
 use crate::transport::error::TransportError;
 use crate::transport::ik::{IkSession, accept_ik_after_preamble};
 use crate::transport::pairing::PairingCoordinator;
@@ -57,7 +56,7 @@ impl TargetTcpListener {
 
     /// Attaches a single-flight, mode-locked [`PairingCoordinator`] to handle `Xx` / `XxPsk3` attempts.
     pub fn with_pairing_coordinator(mut self, pairing: Arc<PairingCoordinator>) -> Self {
-        pairing.set_lan_addrs(resolve_advertisable_lan_addrs(self.bound.local_addr));
+        pairing.set_bound_addr(self.bound.local_addr);
         self.pairing = Some(pairing);
         self
     }
@@ -505,6 +504,16 @@ async fn dispatch_remote_target_frame(
                 _ => Vec::new(),
             };
             let freshness_token = maybe_issue_freshness_token(runtime, ctx).await;
+            let discovery_key = if mode.has_target() {
+                runtime
+                    .node()
+                    .target_db()
+                    .and_then(|tdb| tdb.discovery_key().ok())
+                    .map(|k| k.to_vec())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             vec![pb::Frame {
                 freshness_token,
                 body: Some(pb::frame::Body::Hello(pb::Hello {
@@ -512,6 +521,7 @@ async fn dispatch_remote_target_frame(
                     manifest_hash,
                     controller: mode.has_controller(),
                     target: mode.has_target(),
+                    discovery_key,
                 })),
             }]
         }

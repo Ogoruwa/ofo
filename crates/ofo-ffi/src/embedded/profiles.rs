@@ -160,7 +160,13 @@ impl EmbeddedNode {
                 changed_here |= cdb.revoke_peer_by_display_id(&display_id)?;
             }
             if let Some(tdb) = self.node.target_db() {
-                changed_here |= tdb.revoke_controller_by_display_id(&display_id)?;
+                let revoked_target = tdb.revoke_controller_by_display_id(&display_id)?;
+                if revoked_target && let Ok(new_key) = tdb.discovery_key() {
+                    self.runtime
+                        .discovery_observer()
+                        .on_discovery_key_rotated(new_key);
+                }
+                changed_here |= revoked_target;
             }
             if changed_here {
                 revoked_any = true;
@@ -709,6 +715,7 @@ impl EmbeddedNode {
             addr,
             ephemeral_label: ephemeral_label.to_owned(),
             pairing_open,
+            discovery_tag: None,
         });
         Ok(())
     }

@@ -984,6 +984,7 @@ async fn dispatch_control_frame(
                     manifest_hash,
                     controller: mode.has_controller(),
                     target: mode.has_target(),
+                    discovery_key: Vec::new(),
                 })),
             }]
         }
@@ -1443,6 +1444,7 @@ async fn dispatch_admin_frame(
                     manifest_hash: Vec::new(),
                     controller: mode.has_controller(),
                     target: mode.has_target(),
+                    discovery_key: Vec::new(),
                 })),
             }
         }
@@ -2517,6 +2519,11 @@ async fn handle_admin_command(
                 if let Some(tdb) = node.target_db()
                     && let Ok(changed) = tdb.revoke_controller_by_display_id(display_id)
                 {
+                    if changed && let Ok(new_key) = tdb.discovery_key() {
+                        runtime
+                            .discovery_observer()
+                            .on_discovery_key_rotated(new_key);
+                    }
                     changed_here |= changed;
                 }
                 if changed_here {

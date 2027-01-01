@@ -8,19 +8,22 @@ use ofo_proto::pb;
 use super::{AdapterFailure, AdapterRegistry, ExecutionContext};
 
 /// Capabilities implemented by the iOS adapter (`control.kill` is handled in `TargetEngine`).
-pub(crate) const fn is_implemented(_cap_id: CapabilityId) -> bool {
-    false
+pub(crate) const fn is_implemented(cap_id: CapabilityId) -> bool {
+    matches!(cap_id, CapabilityId::DeviceRing)
 }
 
 pub(crate) async fn execute_platform_step(
-    _registry: &AdapterRegistry,
+    registry: &AdapterRegistry,
     def: &'static CapabilityDef,
-    _args: &[pb::Arg],
+    args: &[pb::Arg],
     _timeout: Duration,
-    _ctx: ExecutionContext<'_>,
+    ctx: ExecutionContext<'_>,
 ) -> Result<pb::Result, AdapterFailure> {
-    Err(AdapterFailure::new(
-        pb::ErrorCode::UnknownCapability,
-        format!("{} is not yet implemented on iOS.", def.id),
-    ))
+    match def.cap_id {
+        CapabilityId::DeviceRing => registry.run_device_ring_via_hook(args, &ctx).await,
+        _ => Err(AdapterFailure::new(
+            pb::ErrorCode::UnknownCapability,
+            format!("{} is not yet implemented on iOS.", def.id),
+        )),
+    }
 }

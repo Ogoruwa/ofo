@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use zeroize::Zeroizing;
 
 use crate::db::{blob_to_32, open_secure_sqlite};
 use crate::error::NodeError;
@@ -81,7 +82,8 @@ impl ControllerDb {
                 platform TEXT NOT NULL DEFAULT '',
                 manifest_hash BLOB,
                 capabilities_blob BLOB,
-                grants_blob BLOB
+                grants_blob BLOB,
+                discovery_key BLOB
             );
             CREATE TABLE IF NOT EXISTS peer_endpoints (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -131,9 +133,46 @@ impl ControllerDb {
         let _ = conn.execute("ALTER TABLE peers ADD COLUMN manifest_hash BLOB", []);
         let _ = conn.execute("ALTER TABLE peers ADD COLUMN capabilities_blob BLOB", []);
         let _ = conn.execute("ALTER TABLE peers ADD COLUMN grants_blob BLOB", []);
+        let _ = conn.execute("ALTER TABLE peers ADD COLUMN discovery_key BLOB", []);
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    /// Stores the authenticated Target-owned `discovery_key` for `node_id`.
+    pub fn set_peer_discovery_key(
+        &self,
+        node_id: &[u8; 32],
+        key: &[u8; 32],
+    ) -> Result<(), NodeError> {
+        let conn = self.conn.lock().expect("controller.db mutex poisoned");
+        conn.execute(
+            "UPDATE peers SET discovery_key = ?2 WHERE node_id = ?1",
+            params![node_id.as_slice(), key.as_slice()],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the cached `discovery_key` for `node_id`, wrapped in [`Zeroizing`].
+    /// Returns `None` if absent or not 32 bytes.
+    pub fn get_peer_discovery_key(
+        &self,
+        node_id: &[u8; 32],
+    ) -> Result<Option<Zeroizing<[u8; 32]>>, NodeError> {
+        let conn = self.conn.lock().expect("controller.db mutex poisoned");
+        let blob: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT discovery_key FROM peers WHERE node_id = ?1",
+                params![node_id.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(blob.and_then(|bytes| {
+            <[u8; 32]>::try_from(bytes.as_slice())
+                .ok()
+                .map(Zeroizing::new)
+        }))
     }
 
     /// Inserts or updates a paired Peer.

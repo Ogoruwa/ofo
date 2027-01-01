@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,9 +13,12 @@ use futures_util::stream::FuturesUnordered;
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use ofo_proto::derive_node_id;
 use ofo_proto::pb;
+use subtle::ConstantTimeEq;
+use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant as TokioInstant, sleep, sleep_until, timeout};
+use zeroize::Zeroizing;
 
 use crate::clock::{BoottimeClockSource, ClockSource};
 use crate::db::Visibility;
@@ -27,6 +30,12 @@ use crate::transport::session::{ControllerSession, ControllerSessionConfig};
 
 /// Canonical mDNS service type advertised by Discoverable Target/Dual Nodes.
 pub const OFO_MDNS_SERVICE_TYPE: &str = "_ofo._tcp.local.";
+/// Domain separation prefix (with trailing NUL separator) for keyed discovery tag derivation.
+pub const DISCOVERY_TAG_DOMAIN: &[u8] = b"ofo-disc-v1\0";
+/// Truncated byte length of the mDNS TXT `dt` discovery hint tag.
+pub const DISCOVERY_TAG_LEN: usize = 8;
+/// mDNS TXT record key carrying the hex-encoded rotating discovery hint tag.
+pub const DISCOVERY_TAG_TXT_KEY: &str = "dt";
 /// Head start given to the primary cached authenticated IP before launching mDNS probes (250–400 ms).
 pub const DEFAULT_HAPPY_EYEBALLS_HEAD_START_MS: u64 = 300;
 /// Maximum concurrent `Noise_IK` probes launched across warm mDNS candidates.
@@ -53,11 +62,68 @@ pub fn is_local_or_private_ip(ip: IpAddr) -> bool {
                 && (v4.is_loopback() || v4.is_private() || v4.is_link_local())
         }
         IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_local_or_private_ip(IpAddr::V4(v4));
+            }
             !v6.is_unspecified()
                 && !v6.is_multicast()
                 && (v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local())
         }
     }
+}
+
+/// Expands an un-scoped IPv6 link-local address (`fe80::` with `scope_id == 0`) across active
+/// non-loopback interface indices so Linux/Android/macOS/Windows connects do not fail with
+/// `EINVAL`. Non-link-local and already-scoped addresses are returned unchanged.
+pub fn expand_link_local_scope_ids(addr: SocketAddr) -> Vec<SocketAddr> {
+    let SocketAddr::V6(v6) = addr else {
+        return vec![addr];
+    };
+    if !v6.ip().is_unicast_link_local() || v6.scope_id() != 0 {
+        return vec![addr];
+    }
+    let mut scope_ids = Vec::new();
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        for iface in ifaces {
+            if iface.is_loopback() || !iface.ip().is_ipv6() {
+                continue;
+            }
+            if let Some(idx) = iface.index
+                && idx != 0
+                && !scope_ids.contains(&idx)
+            {
+                scope_ids.push(idx);
+            }
+        }
+    }
+    if scope_ids.is_empty() {
+        vec![addr]
+    } else {
+        scope_ids
+            .into_iter()
+            .map(|idx| SocketAddr::V6(SocketAddrV6::new(*v6.ip(), v6.port(), 0, idx)))
+            .collect()
+    }
+}
+
+/// Opens a local/LAN TCP connection (IPv4 or IPv6), failing closed for non-local addresses and
+/// automatically attaching a `scope_id` for un-scoped IPv6 link-local (`fe80::`) addresses.
+pub async fn connect_tcp_local(addr: SocketAddr) -> io::Result<(SocketAddr, TcpStream)> {
+    if !is_local_or_private_ip(addr.ip()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("Refusing non-local connection to {addr}: Ofo is strictly LAN-only."),
+        ));
+    }
+    let candidates = expand_link_local_scope_ids(addr);
+    let mut last_err = None;
+    for cand in candidates {
+        match TcpStream::connect(cand).await {
+            Ok(stream) => return Ok((cand, stream)),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no candidate addr")))
 }
 
 /// Enumerates active private/local LAN `SocketAddr`s for `bound_addr`.
@@ -141,6 +207,55 @@ impl EphemeralMdnsIdentity {
     }
 }
 
+/// Canonicalizes an mDNS `ephemeral_label` or fullname before deriving a discovery tag:
+/// trims whitespace, lowercases ASCII, and strips any trailing `._ofo._tcp.local.` / `.local.` / `.`.
+pub fn canonicalize_ephemeral_label(raw: &str) -> String {
+    let mut s = raw.trim().to_ascii_lowercase();
+    let svc_suffix = format!(".{OFO_MDNS_SERVICE_TYPE}").to_ascii_lowercase();
+    let svc_no_dot = svc_suffix.trim_end_matches('.');
+    if let Some(stripped) = s.strip_suffix(&svc_suffix) {
+        s = stripped.to_owned();
+    } else if let Some(stripped) = s.strip_suffix(svc_no_dot) {
+        s = stripped.to_owned();
+    } else if let Some(stripped) = s.strip_suffix(".local.") {
+        s = stripped.to_owned();
+    } else if let Some(stripped) = s.strip_suffix(".local") {
+        s = stripped.to_owned();
+    }
+    s.trim_end_matches('.').trim().to_owned()
+}
+
+/// Derives the 8-byte rotating mDNS discovery hint tag:
+/// `Trunc_8(BLAKE3_keyed(discovery_key, "ofo-disc-v1\0" || canonical(ephemeral_label)))`.
+///
+/// The tag is strictly a discovery hint (never authentication; `Noise_IK` still authenticates).
+pub fn derive_discovery_tag(
+    discovery_key: &[u8; 32],
+    ephemeral_label: &str,
+) -> [u8; DISCOVERY_TAG_LEN] {
+    let normalized = canonicalize_ephemeral_label(ephemeral_label);
+    let mut hasher = blake3::Hasher::new_keyed(discovery_key);
+    hasher.update(DISCOVERY_TAG_DOMAIN);
+    hasher.update(normalized.as_bytes());
+    let digest = hasher.finalize();
+    let mut tag = [0u8; DISCOVERY_TAG_LEN];
+    tag.copy_from_slice(&digest.as_bytes()[..DISCOVERY_TAG_LEN]);
+    tag
+}
+
+/// Leniently parses a 16-char hex `dt` TXT record value into an 8-byte discovery tag.
+/// Returns `None` if absent or malformed so callers never drop the whole mDNS record.
+pub fn parse_discovery_tag_hex(raw: &str) -> Option<[u8; DISCOVERY_TAG_LEN]> {
+    let trimmed = raw.trim();
+    if trimmed.len() != DISCOVERY_TAG_LEN * 2 {
+        return None;
+    }
+    let decoded = HEXLOWER
+        .decode(trimmed.to_ascii_lowercase().as_bytes())
+        .ok()?;
+    <[u8; DISCOVERY_TAG_LEN]>::try_from(decoded.as_slice()).ok()
+}
+
 /// Builds the strict minimal privacy-preserving TXT records (`v`, `roles`, `pair`).
 pub fn build_txt_properties(
     mode: NodeMode,
@@ -155,12 +270,29 @@ pub fn build_txt_properties(
     vec![("v", "1"), ("roles", roles), ("pair", pair)]
 }
 
-#[derive(Debug, Clone)]
+/// Builds mDNS TXT records including the optional rotating 8-byte `dt` discovery tag.
+pub fn build_txt_properties_with_tag(
+    mode: NodeMode,
+    pairing_open: bool,
+    discovery_tag: Option<[u8; DISCOVERY_TAG_LEN]>,
+) -> Vec<(&'static str, String)> {
+    let mut props: Vec<(&'static str, String)> = build_txt_properties(mode, pairing_open)
+        .into_iter()
+        .map(|(k, v)| (k, v.to_owned()))
+        .collect();
+    if let Some(tag) = discovery_tag {
+        props.push((DISCOVERY_TAG_TXT_KEY, HEXLOWER.encode(&tag)));
+    }
+    props
+}
+
+#[derive(Clone)]
 struct AdvertiserState {
     visibility: Visibility,
     pairing_open: bool,
     active_identity: Option<EphemeralMdnsIdentity>,
     active_fullname: Option<String>,
+    discovery_key: Option<Zeroizing<[u8; 32]>>,
 }
 
 /// Privacy-first Target mDNS responder for `_ofo._tcp.local.`.
@@ -206,7 +338,14 @@ impl MdnsAdvertiser {
                 "mDNS daemon failed to start: {e}"
             )))
         })?;
-        Self::with_daemon(Some(daemon), node.mode(), port, initial_visibility)
+        let discovery_key = node.target_db().and_then(|tdb| tdb.discovery_key().ok());
+        Self::with_daemon(
+            Some(daemon),
+            node.mode(),
+            port,
+            initial_visibility,
+            discovery_key,
+        )
     }
 
     /// Constructs an advertiser without spawning a multicast socket daemon (useful in restricted
@@ -222,7 +361,8 @@ impl MdnsAdvertiser {
                     .into(),
             ));
         }
-        Self::with_daemon(None, node.mode(), port, initial_visibility)
+        let discovery_key = node.target_db().and_then(|tdb| tdb.discovery_key().ok());
+        Self::with_daemon(None, node.mode(), port, initial_visibility, discovery_key)
     }
 
     fn with_daemon(
@@ -230,6 +370,7 @@ impl MdnsAdvertiser {
         mode: NodeMode,
         port: u16,
         initial_visibility: Visibility,
+        discovery_key: Option<Zeroizing<[u8; 32]>>,
     ) -> Result<Self, TransportError> {
         let advertiser = Self {
             daemon,
@@ -240,6 +381,7 @@ impl MdnsAdvertiser {
                 pairing_open: false,
                 active_identity: None,
                 active_fullname: None,
+                discovery_key,
             }),
         };
         if initial_visibility == Visibility::Discoverable {
@@ -252,11 +394,14 @@ impl MdnsAdvertiser {
         &self,
         id: &EphemeralMdnsIdentity,
         pairing_open: bool,
+        discovery_key: Option<&Zeroizing<[u8; 32]>>,
     ) -> Result<(), TransportError> {
         let Some(daemon) = &self.daemon else {
             return Ok(());
         };
-        let props = build_txt_properties(self.mode, pairing_open);
+        let tag = discovery_key.map(|k| derive_discovery_tag(k, &id.instance_label));
+        let owned_props = build_txt_properties_with_tag(self.mode, pairing_open, tag);
+        let props: Vec<(&str, &str)> = owned_props.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let info = ServiceInfo::new(
             OFO_MDNS_SERVICE_TYPE,
             &id.instance_label,
@@ -298,7 +443,7 @@ impl MdnsAdvertiser {
                 }
                 let id = EphemeralMdnsIdentity::generate()?;
                 let fullname = id.fullname();
-                self.register_identity(&id, guard.pairing_open)?;
+                self.register_identity(&id, guard.pairing_open, guard.discovery_key.as_ref())?;
                 guard.active_fullname = Some(fullname);
                 guard.active_identity = Some(id);
                 guard.visibility = Visibility::Discoverable;
@@ -317,7 +462,28 @@ impl MdnsAdvertiser {
         if guard.visibility == Visibility::Discoverable
             && let Some(id) = guard.active_identity.as_ref()
         {
-            self.register_identity(id, open)?;
+            self.register_identity(id, open, guard.discovery_key.as_ref())?;
+        }
+        Ok(())
+    }
+
+    /// Replaces the Target `discovery_key` and, when actively advertising, unregisters the old
+    /// instance and immediately republishes under a fresh `ephemeral_label` and `dt` tag so a
+    /// revoked Controller (or passive observer) cannot link the rotation across advertisements.
+    pub fn rotate_identity(&self, new_key: Zeroizing<[u8; 32]>) -> Result<(), TransportError> {
+        let mut guard = self.state.lock().expect("advertiser mutex poisoned");
+        guard.discovery_key = Some(new_key);
+        if guard.visibility == Visibility::Discoverable {
+            if let Some(old_fullname) = guard.active_fullname.take()
+                && let Some(daemon) = &self.daemon
+            {
+                let _ = daemon.unregister(&old_fullname);
+            }
+            let id = EphemeralMdnsIdentity::generate()?;
+            let fullname = id.fullname();
+            self.register_identity(&id, guard.pairing_open, guard.discovery_key.as_ref())?;
+            guard.active_fullname = Some(fullname);
+            guard.active_identity = Some(id);
         }
         Ok(())
     }
@@ -390,17 +556,23 @@ pub struct DiscoveredEndpoint {
     pub addr: SocketAddr,
     pub ephemeral_label: String,
     pub pairing_open: bool,
+    /// Optional 8-byte rotating discovery hint parsed from mDNS TXT `dt` (never authentication).
+    pub discovery_tag: Option<[u8; DISCOVERY_TAG_LEN]>,
 }
 
 /// Sleep-counting negative cache keyed by `(ip, port, ephemeral_label)`.
 ///
-/// Prevents repeatedly hammering an unresponsive or imposter mDNS endpoint during its `60 s` TTL,
-/// while immediately bypassing the entry if the remote Peer rotates its IP, port, or ephemeral label.
+/// Prevents repeatedly hammering an unresponsive or imposter mDNS endpoint for a given peer
+/// during its `60 s` TTL, while immediately bypassing the entry if the remote Peer rotates its
+/// IP, port, or ephemeral label. Scoped by `peer_node_id` so probing Peer Y while searching for
+/// Peer X never poisons Peer Y's own endpoint.
+type NegativeCacheKey = ([u8; 32], IpAddr, u16, String);
+
 pub struct NegativeEndpointCache {
     clock: Arc<dyn ClockSource>,
     ttl_ms: u64,
     max_entries: usize,
-    entries: Mutex<HashMap<(IpAddr, u16, String), u64>>,
+    entries: Mutex<HashMap<NegativeCacheKey, u64>>,
 }
 
 impl std::fmt::Debug for NegativeEndpointCache {
@@ -437,14 +609,20 @@ impl NegativeEndpointCache {
         self
     }
 
-    /// Records a failed/dropped handshake for `(ip, port, ephemeral_label)` at `clock.now_ms()`.
-    pub fn record_failure(&self, ip: IpAddr, port: u16, ephemeral_label: &str) {
+    /// Records a failed/dropped handshake for `(peer_node_id, ip, port, ephemeral_label)` at `clock.now_ms()`.
+    pub fn record_failure(
+        &self,
+        peer_node_id: &[u8; 32],
+        ip: IpAddr,
+        port: u16,
+        ephemeral_label: &str,
+    ) {
         let now = self.clock.now_ms();
         let mut map = self.entries.lock().expect("negative cache mutex poisoned");
         let ttl = self.ttl_ms;
         map.retain(|_, &mut recorded_at| now.saturating_sub(recorded_at) < ttl);
 
-        let key = (ip, port, ephemeral_label.to_owned());
+        let key = (*peer_node_id, ip, port, ephemeral_label.to_owned());
         if map.len() >= self.max_entries
             && !map.contains_key(&key)
             && let Some(oldest_key) = map.iter().min_by_key(|(_, ts)| *ts).map(|(k, _)| k.clone())
@@ -454,10 +632,16 @@ impl NegativeEndpointCache {
         map.insert(key, now);
     }
 
-    /// Returns `true` if `(ip, port, ephemeral_label)` has an unexpired negative entry.
-    pub fn is_blocked(&self, ip: IpAddr, port: u16, ephemeral_label: &str) -> bool {
+    /// Returns `true` if `(peer_node_id, ip, port, ephemeral_label)` has an unexpired negative entry.
+    pub fn is_blocked(
+        &self,
+        peer_node_id: &[u8; 32],
+        ip: IpAddr,
+        port: u16,
+        ephemeral_label: &str,
+    ) -> bool {
         let now = self.clock.now_ms();
-        let key = (ip, port, ephemeral_label.to_owned());
+        let key = (*peer_node_id, ip, port, ephemeral_label.to_owned());
         let mut map = self.entries.lock().expect("negative cache mutex poisoned");
         let Some(&recorded_at) = map.get(&key) else {
             return false;
@@ -628,6 +812,9 @@ fn endpoints_from_service_info(info: &ServiceInfo) -> Option<(String, Vec<Discov
         return None;
     }
     let pairing_open = info.get_property_val_str("pair") == Some("1");
+    let discovery_tag = info
+        .get_property_val_str(DISCOVERY_TAG_TXT_KEY)
+        .and_then(parse_discovery_tag_hex);
 
     let mut ips: Vec<IpAddr> = info
         .get_addresses()
@@ -647,6 +834,7 @@ fn endpoints_from_service_info(info: &ServiceInfo) -> Option<(String, Vec<Discov
             addr: SocketAddr::new(ip, port),
             ephemeral_label: ephemeral_label.clone(),
             pairing_open,
+            discovery_tag,
         })
         .collect();
     Some((fullname, endpoints))
@@ -825,12 +1013,65 @@ pub async fn connect_ik_happy_eyeballs(
         ));
     }
 
+    let peer_discovery_key = cdb.get_peer_discovery_key(peer_node_id)?;
+    let self_discovery_key = node.target_db().and_then(|tdb| tdb.discovery_key().ok());
+    let is_self_endpoint = |cand: &DiscoveredEndpoint| -> bool {
+        match (&self_discovery_key, cand.discovery_tag) {
+            (Some(key), Some(actual_tag)) => {
+                let expected = derive_discovery_tag(key, &cand.ephemeral_label);
+                bool::from(actual_tag.ct_eq(&expected))
+            }
+            _ => false,
+        }
+    };
+    let warm_candidates: Vec<DiscoveredEndpoint> = warm_cache
+        .candidates()
+        .into_iter()
+        .filter(|cand| !is_self_endpoint(cand))
+        .collect();
+    let tag_matches_key = |cand: &DiscoveredEndpoint| -> bool {
+        match (&peer_discovery_key, cand.discovery_tag) {
+            (Some(key), Some(actual_tag)) => {
+                let expected = derive_discovery_tag(key, &cand.ephemeral_label);
+                bool::from(actual_tag.ct_eq(&expected))
+            }
+            _ => false,
+        }
+    };
     let cached_addrs: Vec<SocketAddr> = cdb
         .list_endpoints(peer_node_id)?
         .into_iter()
         .filter_map(|ep| ep.addr.parse::<SocketAddr>().ok())
         .collect();
-    let primary_cached = cached_addrs.first().copied();
+    let db_primary_cached = cached_addrs.first().copied();
+    let first_tag_match_addr = warm_candidates
+        .iter()
+        .find(|cand| {
+            !negative_cache.is_blocked(
+                peer_node_id,
+                cand.addr.ip(),
+                cand.addr.port(),
+                &cand.ephemeral_label,
+            ) && tag_matches_key(cand)
+        })
+        .map(|cand| cand.addr);
+    let primary_has_mismatched_tag = db_primary_cached.is_some_and(|p| {
+        peer_discovery_key.is_some()
+            && warm_candidates.iter().any(|cand| {
+                cand.addr == p && cand.discovery_tag.is_some() && !tag_matches_key(cand)
+            })
+    });
+    // Prefer a tag-matching warm candidate ahead of a stale cached IP (DHCP reuse) so we
+    // avoid even a single bystander `NoiseDecrypt` probe.
+    let primary_cached = match (db_primary_cached, first_tag_match_addr) {
+        (Some(p), Some(tm))
+            if tm != p && (primary_has_mismatched_tag || peer_discovery_key.is_some()) =>
+        {
+            Some(tm)
+        }
+        (Some(_), None) if primary_has_mismatched_tag => None,
+        (p, tm) => p.or(tm),
+    };
 
     let total_budget = Duration::from_millis(config.total_budget_ms.max(1));
     let overall_deadline = TokioInstant::now() + total_budget;
@@ -877,24 +1118,41 @@ pub async fn connect_ik_happy_eyeballs(
     }
 
     let mut remaining_warm: VecDeque<DiscoveredEndpoint> = VecDeque::new();
-    for addr in cached_addrs.into_iter().skip(1) {
+    let mut tag_matches: VecDeque<DiscoveredEndpoint> = VecDeque::new();
+    let mut fallback_warm: VecDeque<DiscoveredEndpoint> = VecDeque::new();
+    for addr in cached_addrs {
         if seen_addrs.insert(addr) {
             remaining_warm.push_back(DiscoveredEndpoint {
                 addr,
                 ephemeral_label: String::new(),
                 pairing_open: false,
+                discovery_tag: None,
             });
         }
     }
-    for cand in warm_cache.candidates() {
+    for cand in warm_candidates {
         if !seen_addrs.insert(cand.addr) {
             continue;
         }
-        if negative_cache.is_blocked(cand.addr.ip(), cand.addr.port(), &cand.ephemeral_label) {
+        if negative_cache.is_blocked(
+            peer_node_id,
+            cand.addr.ip(),
+            cand.addr.port(),
+            &cand.ephemeral_label,
+        ) {
             continue;
         }
-        remaining_warm.push_back(cand);
+        if tag_matches_key(&cand) {
+            tag_matches.push_back(cand);
+        } else {
+            fallback_warm.push_back(cand);
+        }
     }
+    // Prefer tag-matching warm candidates first to avoid probing bystanders; fall back to
+    // non-matching candidates only if no cached or tag-matching candidate exists/succeeds
+    // (handles stale `discovery_key` after another Controller is revoked).
+    remaining_warm.extend(tag_matches);
+    remaining_warm.extend(fallback_warm);
 
     if !cached_active && remaining_warm.is_empty() {
         return Err(last_err.unwrap_or_else(|| {
@@ -952,6 +1210,7 @@ pub async fn connect_ik_happy_eyeballs(
                             )
                         {
                             negative_cache.record_failure(
+                                peer_node_id,
                                 cand.addr.ip(),
                                 cand.addr.port(),
                                 &cand.ephemeral_label,

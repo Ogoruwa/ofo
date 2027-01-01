@@ -1,7 +1,7 @@
 //! Core embedded Node lifecycle, status, directory, auth, and helper accessors.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -101,6 +101,17 @@ impl DiscoveryObserver for FfiDiscoveryObserver {
                 .map_err(|e| NodeError::Ipc(format!("mDNS visibility update failed: {e}")))?;
         }
         Ok(())
+    }
+
+    fn on_discovery_key_rotated(&self, new_key: zeroize::Zeroizing<[u8; 32]>) {
+        let adv = self
+            .advertiser
+            .lock()
+            .expect("advertiser mutex poisoned")
+            .clone();
+        if let Some(adv) = adv {
+            let _ = adv.rotate_identity(new_key);
+        }
     }
 
     fn discovery_status(&self) -> DiscoveryStatus {
@@ -366,7 +377,7 @@ impl EmbeddedNode {
         let listening_port = if mode.has_target() {
             let mut listener = TargetTcpListener::bind(
                 Arc::clone(&runtime),
-                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
                 None,
             )
             .await?;

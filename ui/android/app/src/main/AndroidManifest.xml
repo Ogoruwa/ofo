@@ -24,6 +24,7 @@
     <!-- Required for user-initiated foreground LAN listener & Active-Control notification -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -48,13 +49,16 @@
             android:name=".OfoNodeForegroundService"
             android:exported="false"
             android:stopWithTask="false"
-            android:foregroundServiceType="connectedDevice|specialUse">
+            android:foregroundServiceType="connectedDevice|microphone|specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Local LAN device control listener and mDNS responder initiated by the device owner" />
         </service>
         <service
             android:name=".OfoOziLiveOverlayService"
+            android:exported="false" />
+        <receiver
+            android:name=".OfoDeviceRingStopReceiver"
             android:exported="false" />
         <receiver
             android:name=".OfoOziControlWidgetProvider"

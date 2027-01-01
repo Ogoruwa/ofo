@@ -5,6 +5,7 @@ use std::sync::Mutex;
 
 use ofo_proto::IkReplayGuard;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use zeroize::Zeroizing;
 
 use crate::db::{blob_to_32, open_secure_sqlite};
 use crate::error::NodeError;
@@ -221,6 +222,7 @@ impl TargetDb {
             "ALTER TABLE paired_controllers ADD COLUMN last_seen_unix_ms INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        let _ = conn.execute("ALTER TABLE node_state ADD COLUMN discovery_key BLOB", []);
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -390,6 +392,46 @@ impl TargetDb {
         Ok(out)
     }
 
+    /// Returns the Target-owned 32-byte `discovery_key`, generating and persisting one if absent
+    /// or malformed. Wrapped in [`Zeroizing`] and never exposed in DTOs or logs.
+    pub fn discovery_key(&self) -> Result<Zeroizing<[u8; 32]>, NodeError> {
+        let mut conn = self.conn.lock().expect("target.db mutex poisoned");
+        let existing: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT discovery_key FROM node_state WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(bytes) = existing
+            && let Ok(key) = <[u8; 32]>::try_from(bytes.as_slice())
+        {
+            return Ok(Zeroizing::new(key));
+        }
+        let mut key = Zeroizing::new([0u8; 32]);
+        getrandom::getrandom(&mut *key).map_err(|e| NodeError::Keystore(e.to_string()))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE node_state SET discovery_key = ?1 WHERE id = 1",
+            params![key.as_slice()],
+        )?;
+        tx.commit()?;
+        Ok(key)
+    }
+
+    /// Generates and persists a fresh 32-byte Target `discovery_key`.
+    pub fn rotate_discovery_key(&self) -> Result<Zeroizing<[u8; 32]>, NodeError> {
+        let mut key = Zeroizing::new([0u8; 32]);
+        getrandom::getrandom(&mut *key).map_err(|e| NodeError::Keystore(e.to_string()))?;
+        let conn = self.conn.lock().expect("target.db mutex poisoned");
+        conn.execute(
+            "UPDATE node_state SET discovery_key = ?1 WHERE id = 1",
+            params![key.as_slice()],
+        )?;
+        Ok(key)
+    }
+
     pub fn revoke_controller_by_display_id(&self, display_id: &str) -> Result<bool, NodeError> {
         let mut conn = self.conn.lock().expect("target.db mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -402,6 +444,14 @@ impl TargetDb {
             "UPDATE paired_controllers SET revoked = 1 WHERE display_id = ?1",
             params![display_id],
         )?;
+        if changed > 0 {
+            let mut new_key = Zeroizing::new([0u8; 32]);
+            getrandom::getrandom(&mut *new_key).map_err(|e| NodeError::Keystore(e.to_string()))?;
+            tx.execute(
+                "UPDATE node_state SET discovery_key = ?1 WHERE id = 1",
+                params![new_key.as_slice()],
+            )?;
+        }
         tx.commit()?;
         Ok(changed > 0)
     }

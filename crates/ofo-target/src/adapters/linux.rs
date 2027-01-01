@@ -44,10 +44,10 @@ pub(crate) async fn execute_platform_step(
         CapabilityId::AudioMute => registry.run_audio_mute(args, timeout, &ctx).await,
         CapabilityId::AudioVolumeSet => registry.run_audio_volume_set(args, timeout, &ctx).await,
         CapabilityId::AudioVolumeStep => registry.run_audio_volume_step(args, timeout, &ctx).await,
-        CapabilityId::MediaNext => registry.run_playerctl("next", timeout, &ctx).await,
-        CapabilityId::MediaPause => registry.run_playerctl("pause", timeout, &ctx).await,
-        CapabilityId::MediaPrevious => registry.run_playerctl("previous", timeout, &ctx).await,
-        CapabilityId::MediaResume => registry.run_playerctl("play", timeout, &ctx).await,
+        CapabilityId::MediaNext => registry.run_media_mpris("next", timeout, &ctx).await,
+        CapabilityId::MediaPause => registry.run_media_mpris("pause", timeout, &ctx).await,
+        CapabilityId::MediaPrevious => registry.run_media_mpris("previous", timeout, &ctx).await,
+        CapabilityId::MediaResume => registry.run_media_mpris("play", timeout, &ctx).await,
         CapabilityId::DisplayBrightnessSet => {
             registry.run_brightness_set(args, timeout, &ctx).await
         }
@@ -406,6 +406,34 @@ impl AdapterRegistry {
         }
     }
 
+    async fn run_media_mpris(
+        &self,
+        subcmd: &str,
+        timeout: Duration,
+        ctx: &ExecutionContext<'_>,
+    ) -> Result<pb::Result, AdapterFailure> {
+        let mut cancel_rx = ctx.cancel_rx.clone();
+        let mpris_res = tokio::select! {
+            _ = cancel_rx.changed() => {
+                return Ok(status_result(ctx.request_id, pb::Status::Cancelled));
+            }
+            res = tokio::time::timeout(timeout, call_mpris_player(subcmd)) => res,
+        };
+        match mpris_res {
+            Ok(Ok(())) => Ok(status_result(ctx.request_id, pb::Status::Ok)),
+            Ok(Err(MprisError::NoMediaLoaded)) => Err(AdapterFailure::new(
+                pb::ErrorCode::Denied,
+                "No active media track is loaded to play.",
+            )),
+            // Fall back to `playerctl` only when D-Bus/MPRIS is unavailable or has no players.
+            Ok(Err(MprisError::Unavailable)) => self.run_playerctl(subcmd, timeout, ctx).await,
+            Ok(Err(MprisError::Failed(msg))) => {
+                Err(AdapterFailure::new(pb::ErrorCode::Denied, msg))
+            }
+            Err(_) => Ok(status_result(ctx.request_id, pb::Status::TimedOut)),
+        }
+    }
+
     async fn run_playerctl(
         &self,
         subcmd: &str,
@@ -418,6 +446,28 @@ impl AdapterRegistry {
             .run(&spec, timeout, true, ctx.cancel_rx.clone())
             .await
             .map_err(map_process_err)?;
+        if subcmd == "play" && matches!(outcome.status, ProcessStatus::Exited(0)) {
+            // Confirm playback actually started; players open with no media loaded exit 0 without playing.
+            let status_spec = CommandSpec::new("playerctl").arg("status");
+            if let Ok(status_out) = self
+                .executor
+                .run(
+                    &status_spec,
+                    Duration::from_secs(2),
+                    true,
+                    ctx.cancel_rx.clone(),
+                )
+                .await
+            {
+                let state = status_out.stdout.trim();
+                if !state.eq_ignore_ascii_case("Playing") {
+                    return Err(AdapterFailure::new(
+                        pb::ErrorCode::Denied,
+                        "No active media track is loaded to play.",
+                    ));
+                }
+            }
+        }
         Ok(map_outcome_to_result(ctx.request_id, outcome))
     }
 
@@ -484,16 +534,117 @@ impl AdapterRegistry {
         _timeout: Duration,
         ctx: &ExecutionContext<'_>,
     ) -> Result<pb::Result, AdapterFailure> {
-        let seconds = get_int_arg(args, "seconds")?.clamp(1, 60);
-        let ring_timeout = Duration::from_secs(seconds as u64);
-        let spec =
-            CommandSpec::new("canberra-gtk-play").args(["--id=phone-incoming-call", "--loop=60"]);
+        let raw_seconds = get_int_arg(args, ofo_catalog::constants::DEVICE_RING_ARG_SECONDS)?;
+        let play_once = raw_seconds == ofo_catalog::constants::DEVICE_RING_FINISH_SENTINEL;
+        let ring_timeout = Duration::from_secs(if play_once {
+            ofo_catalog::constants::DEVICE_RING_MAX_SECS as u64
+        } else {
+            raw_seconds.clamp(
+                ofo_catalog::constants::DEVICE_RING_MIN_SECS,
+                ofo_catalog::constants::DEVICE_RING_MAX_SECS,
+            ) as u64
+        });
+
+        // 1. Desktop sound theme via libcanberra (`phone-incoming-call`).
+        // `--loop=60` is 60 repeats (not seconds), intentionally bounded here because
+        // `ProcessExecutor` terminates the process tree after `ring_timeout` (1..=60 s),
+        // on `cancel`, or on Tier 9 `control.kill`. In `"ring finish"` mode (`play_once`),
+        // omit `--loop` so the sound file plays once to completion.
+        let mut canberra = CommandSpec::new("canberra-gtk-play").arg("--id=phone-incoming-call");
+        if !play_once {
+            canberra = canberra.arg("--loop=60");
+        }
+        let canberra_outcome = self
+            .executor
+            .run(&canberra, ring_timeout, true, ctx.cancel_rx.clone())
+            .await;
+        match canberra_outcome {
+            // `canberra-gtk-play --loop=60` runs until `ring_timeout` expires, so TimedOut is normal completion.
+            Ok(outcome) if matches!(outcome.status, ProcessStatus::TimedOut) => {
+                return Ok(status_result(ctx.request_id, pb::Status::Ok));
+            }
+            Ok(outcome) => return Ok(map_outcome_to_result(ctx.request_id, outcome)),
+            Err(ProcessError::Spawn { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(map_process_err(err)),
+        }
+
+        // 2. PipeWire / PulseAudio playing the freedesktop sound file directly (no GTK required).
+        const RING_OGA: &str = "/usr/share/sounds/freedesktop/stereo/phone-incoming-call.oga";
+        if Path::new(RING_OGA).is_file() {
+            let deadline = tokio::time::Instant::now() + ring_timeout;
+            for tool in ["pw-play", "paplay"] {
+                let mut used = false;
+                loop {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Ok(status_result(ctx.request_id, pb::Status::Ok));
+                    }
+                    let spec = CommandSpec::new(tool).arg(RING_OGA);
+                    match self
+                        .executor
+                        .run(&spec, remaining, true, ctx.cancel_rx.clone())
+                        .await
+                    {
+                        Ok(outcome) if matches!(outcome.status, ProcessStatus::TimedOut) => {
+                            return Ok(status_result(ctx.request_id, pb::Status::Ok));
+                        }
+                        Ok(outcome) if matches!(outcome.status, ProcessStatus::Cancelled) => {
+                            return Ok(map_outcome_to_result(ctx.request_id, outcome));
+                        }
+                        Ok(outcome) if matches!(outcome.status, ProcessStatus::Exited(0)) => {
+                            if play_once {
+                                return Ok(status_result(ctx.request_id, pb::Status::Ok));
+                            }
+                            used = true;
+                            let mut cancel_rx = ctx.cancel_rx.clone();
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(800)) => continue,
+                                _ = cancel_rx.changed() => {
+                                    return Ok(status_result(ctx.request_id, pb::Status::Cancelled));
+                                }
+                            }
+                        }
+                        Ok(outcome) => {
+                            if used {
+                                return Ok(map_outcome_to_result(ctx.request_id, outcome));
+                            }
+                            break;
+                        }
+                        Err(ProcessError::Spawn { source, .. })
+                            if source.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            break;
+                        }
+                        Err(err) => return Err(map_process_err(err)),
+                    }
+                }
+            }
+        }
+
+        // 3. Direct pure-Rust dual-tone phone ring via `DeviceRingHook` (`cpal`) when available.
+        if self.ring_hook.is_some()
+            && let Ok(res) = self.run_device_ring_via_hook(args, ctx).await
+        {
+            return Ok(res);
+        }
+
+        // 4. Headless ALSA fallback: warm 440 Hz A4 sine wave (easier on the ears than 1 kHz).
+        // `-l 0` loops indefinitely until `ProcessExecutor` kills the process tree at
+        // `speaker_timeout` (1..=60 s), on `cancel`, or on Tier 9 `control.kill`.
+        // Synthesized audio ignores `"ring finish"` and uses `DEVICE_RING_DEFAULT_SECS`.
+        let speaker_timeout = if play_once {
+            Duration::from_secs(ofo_catalog::constants::DEVICE_RING_DEFAULT_SECS as u64)
+        } else {
+            ring_timeout
+        };
+        let speaker = CommandSpec::new("speaker-test")
+            .args(["-t", "sine", "-f", "440", "-c", "1", "-l", "0"]);
         let outcome = self
             .executor
-            .run(&spec, ring_timeout, true, ctx.cancel_rx.clone())
+            .run(&speaker, speaker_timeout, true, ctx.cancel_rx.clone())
             .await
             .map_err(map_process_err)?;
-        // `canberra-gtk-play --loop=60` runs until `ring_timeout` expires, so TimedOut is normal completion.
         match outcome.status {
             ProcessStatus::TimedOut => Ok(status_result(ctx.request_id, pb::Status::Ok)),
             _ => Ok(map_outcome_to_result(ctx.request_id, outcome)),
@@ -520,4 +671,98 @@ impl AdapterRegistry {
             .map_err(map_process_err)?;
         Ok(map_outcome_to_result(ctx.request_id, outcome))
     }
+}
+
+enum MprisError {
+    Unavailable,
+    NoMediaLoaded,
+    Failed(String),
+}
+
+async fn mpris_get_playback_status(conn: &zbus::Connection, bus_name: &str) -> Option<String> {
+    let reply = conn
+        .call_method(
+            Some(bus_name),
+            "/org/mpris/MediaPlayer2",
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &("org.mpris.MediaPlayer2.Player", "PlaybackStatus"),
+        )
+        .await
+        .ok()?;
+    let val: zbus::zvariant::OwnedValue = reply.body().deserialize().ok()?;
+    val.try_into().ok()
+}
+
+async fn call_mpris_player(subcmd: &str) -> Result<(), MprisError> {
+    let method = match subcmd {
+        "play" => "Play",
+        "pause" => "Pause",
+        "next" => "Next",
+        "previous" => "Previous",
+        _ => {
+            return Err(MprisError::Failed(format!(
+                "Unsupported media command: {subcmd}"
+            )));
+        }
+    };
+    let conn = zbus::Connection::session()
+        .await
+        .map_err(|_| MprisError::Unavailable)?;
+    let list_reply = conn
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "ListNames",
+            &(),
+        )
+        .await
+        .map_err(|_| MprisError::Unavailable)?;
+    let names: Vec<String> = list_reply
+        .body()
+        .deserialize()
+        .map_err(|_| MprisError::Unavailable)?;
+    let players: Vec<String> = names
+        .into_iter()
+        .filter(|n| n.starts_with("org.mpris.MediaPlayer2."))
+        .collect();
+    if players.is_empty() {
+        return Err(MprisError::Unavailable);
+    }
+
+    let preferred_status = match subcmd {
+        "play" => "Paused",
+        _ => "Playing",
+    };
+    let mut chosen: Option<String> = None;
+    for name in &players {
+        if let Some(status) = mpris_get_playback_status(&conn, name).await
+            && status.eq_ignore_ascii_case(preferred_status)
+        {
+            chosen = Some(name.clone());
+            break;
+        }
+    }
+    let target = chosen.unwrap_or_else(|| players[0].clone());
+
+    conn.call_method(
+        Some(target.as_str()),
+        "/org/mpris/MediaPlayer2",
+        Some("org.mpris.MediaPlayer2.Player"),
+        method,
+        &(),
+    )
+    .await
+    .map_err(|err| MprisError::Failed(format!("MPRIS {method} failed: {err}")))?;
+
+    if subcmd == "play" {
+        let status = mpris_get_playback_status(&conn, &target)
+            .await
+            .unwrap_or_default();
+        if !status.eq_ignore_ascii_case("Playing") {
+            return Err(MprisError::NoMediaLoaded);
+        }
+    }
+    Ok(())
 }

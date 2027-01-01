@@ -45,6 +45,7 @@ fn parse_hint(bytes: &[u8]) -> Option<DiscoveredEndpoint> {
         addr: SocketAddr::V4(SocketAddrV4::new(ip, port)),
         ephemeral_label: String::new(),
         pairing_open: false,
+        discovery_tag: None,
     })
 }
 

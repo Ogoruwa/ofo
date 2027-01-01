@@ -1,3 +1,4 @@
+import AVFoundation
 import Flutter
 import LocalAuthentication
 import Network
@@ -19,6 +20,149 @@ private func ofoInjectDiscoveredEndpoint(
   _ labelLen: Int,
   _ pairingOpen: UInt8
 ) -> UInt8
+
+@_silgen_name("ofo_register_device_ringer")
+private func ofoRegisterDeviceRinger(
+  _ startFn: (@convention(c) (UInt32) -> UInt8)?,
+  _ stopFn: (@convention(c) () -> Void)?
+) -> UInt8
+
+/// Native iOS `device.ring` player using `AVAudioPlayer` with `AVAudioSession.Category.playback`
+/// so find-my-device audio follows the playback session and rings even with the mute switch on.
+final class OfoDeviceRinger {
+  static let shared = OfoDeviceRinger()
+  private var player: AVAudioPlayer?
+  private var stopTimer: Timer?
+  private lazy var ringWavData: Data = Self.buildPhoneRingWav()
+
+  func registerWithRust() {
+    _ = ofoRegisterDeviceRinger(
+      { durationSecs in
+        OfoDeviceRinger.shared.start(durationSecs: Int(durationSecs)) ? 1 : 0
+      },
+      {
+        OfoDeviceRinger.shared.stop()
+      }
+    )
+  }
+
+  func start(durationSecs: Int) -> Bool {
+    if Thread.isMainThread {
+      NSLog("OfoDeviceRinger: start() must be called off the main thread to avoid blocking.")
+      return false
+    }
+    let clamped = max(1, min(60, durationSecs))
+    let semaphore = DispatchSemaphore(value: 0)
+    var started = false
+
+    DispatchQueue.main.async {
+      defer { semaphore.signal() }
+      self.stopOnMain()
+      do {
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playback, options: [])
+        try session.setActive(true)
+        if session.outputVolume <= 0 {
+          NSLog("OfoDeviceRinger: outputVolume is 0; failing closed.")
+          self.stopOnMain()
+          return
+        }
+        let audioPlayer = try AVAudioPlayer(data: self.ringWavData, fileTypeHint: AVFileType.wav.rawValue)
+        audioPlayer.numberOfLoops = -1
+        audioPlayer.volume = 1.0
+        guard audioPlayer.prepareToPlay(), audioPlayer.play() else {
+          NSLog("OfoDeviceRinger: AVAudioPlayer failed to prepare or play.")
+          self.stopOnMain()
+          return
+        }
+        self.player = audioPlayer
+        started = true
+      } catch {
+        NSLog("OfoDeviceRinger: failed to start playback: \(error.localizedDescription)")
+        self.stopOnMain()
+        return
+      }
+      self.stopTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(clamped), repeats: false) { [weak self] _ in
+        self?.stopOnMain()
+      }
+    }
+
+    if semaphore.wait(timeout: .now() + .seconds(3)) == .timedOut {
+      NSLog("OfoDeviceRinger: timed out waiting for AVAudioPlayer to start.")
+      DispatchQueue.main.async {
+        self.stopOnMain()
+      }
+      return false
+    }
+    return started
+  }
+
+  func stop() {
+    DispatchQueue.main.async {
+      self.stopOnMain()
+    }
+  }
+
+  private func stopOnMain() {
+    stopTimer?.invalidate()
+    stopTimer = nil
+    player?.stop()
+    player = nil
+    try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+  }
+
+  /// Synthesizes one 3.5 s cycle (`2.0 s` dual-tone `440 Hz + 480 Hz` ring with `25 ms` fades
+  /// followed by `1.5 s` silence) as 16-bit mono 16 kHz PCM WAV so no bundled file is needed.
+  private static func buildPhoneRingWav() -> Data {
+    let sampleRate: UInt32 = 16_000
+    let ringOnSamples = Int(sampleRate * 2)
+    let cycleSamples = Int(sampleRate) * 7 / 2
+    let fadeSamples = Int(sampleRate) / 40 // 25 ms
+    let dataSize = UInt32(cycleSamples * 2)
+
+    var data = Data(capacity: 44 + Int(dataSize))
+    func appendLE<T: FixedWidthInteger>(_ value: T) {
+      var le = value.littleEndian
+      withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+
+    data.append(contentsOf: Array("RIFF".utf8))
+    appendLE(36 + dataSize)
+    data.append(contentsOf: Array("WAVEfmt ".utf8))
+    appendLE(UInt32(16)) // PCM fmt chunk size
+    appendLE(UInt16(1)) // PCM format
+    appendLE(UInt16(1)) // mono
+    appendLE(sampleRate)
+    appendLE(sampleRate * 2) // byte rate
+    appendLE(UInt16(2)) // block align
+    appendLE(UInt16(16)) // bits per sample
+    data.append(contentsOf: Array("data".utf8))
+    appendLE(dataSize)
+
+    let twoPi = 2.0 * Double.pi
+    let sr = Double(sampleRate)
+    for i in 0..<cycleSamples {
+      let sample: Int16
+      if i < ringOnSamples {
+        let t = Double(i) / sr
+        let env: Double
+        if i < fadeSamples {
+          env = Double(i) / Double(fadeSamples)
+        } else if i > ringOnSamples - fadeSamples {
+          env = max(0.0, Double(ringOnSamples - i) / Double(fadeSamples))
+        } else {
+          env = 1.0
+        }
+        let s = 0.25 * env * 0.5 * (sin(twoPi * 440.0 * t) + sin(twoPi * 480.0 * t))
+        sample = Int16(max(-1.0, min(1.0, s)) * Double(Int16.max))
+      } else {
+        sample = 0
+      }
+      appendLE(sample)
+    }
+    return data
+  }
+}
 
 /// Callable from App Intents, Control Center controls, or Action Button shortcuts so
 /// Tier 9 Halt engages without waking Flutter.
@@ -200,6 +344,7 @@ final class OfoDiscoveryBrowser {
     if #available(iOS 13.0, *) {
       OfoOziKeychainEnvelope.registerWithRust()
     }
+    OfoDeviceRinger.shared.registerWithRust()
     let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "OfoNativeChannels")
 
     let ble = FlutterMethodChannel(

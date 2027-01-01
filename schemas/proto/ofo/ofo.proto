@@ -36,6 +36,7 @@ message Hello {
   bytes manifest_hash = 2;  // Target only, 32 bytes
   bool controller = 3;
   bool target = 4;
+  bytes discovery_key = 5;  // Target only, 32 bytes (optional; omitted by older peers)
 }
 
 message CapabilityListRequest {}

@@ -149,5 +149,18 @@ def main() -> None:
         assert out.hex() == dk["output"]
     print("PASS derive_key")
 
+    for dt in data.get("discovery_tag", []):
+        norm = dt["raw_label"].strip().lower()
+        for suf in ("._ofo._tcp.local.", "._ofo._tcp.local", ".local.", ".local"):
+            if norm.endswith(suf):
+                norm = norm[: -len(suf)]
+                break
+        norm = norm.rstrip(".").strip()
+        assert norm == dt["canonical_label"], f"canonical mismatch for {dt['raw_label']!r}"
+        key = bytes.fromhex(dt["discovery_key"])
+        digest = blake3(b"ofo-disc-v1\x00" + norm.encode("utf-8"), key=key).digest()
+        assert digest[:8].hex() == dt["tag"], f"discovery_tag mismatch for {dt['raw_label']!r}"
+    print("PASS discovery_tag")
+
 if __name__ == "__main__":
     main()

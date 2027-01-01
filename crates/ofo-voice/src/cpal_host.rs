@@ -340,6 +340,7 @@ pub fn start_stt_kws_listener(
             while !stop_thread.load(Ordering::SeqCst) {
                 if paused_thread.load(Ordering::SeqCst) || !enabled_thread.load(Ordering::SeqCst) {
                     pre_roll.wipe();
+                    spotter.reset();
                     if let Some(mut o) = opened.take() {
                         o.consumer.clear_and_zero();
                         if let Some(r) = &o.resampler {
@@ -382,9 +383,20 @@ pub fn start_stt_kws_listener(
                             retries = 0;
                         }
                         Err(err) => {
-                            eprintln!("ofo-kws-loop: failed to reopen microphone: {err}");
-                            enabled_thread.store(false, Ordering::SeqCst);
-                            break;
+                            if retries >= 6 {
+                                eprintln!(
+                                    "ofo-kws-loop: failed to reopen microphone after {retries} retries: {err}"
+                                );
+                                enabled_thread.store(false, Ordering::SeqCst);
+                                break;
+                            }
+                            eprintln!(
+                                "ofo-kws-loop: failed to reopen microphone (attempt {}): {err}",
+                                retries + 1
+                            );
+                            thread::sleep(Duration::from_millis(backoff_ms));
+                            backoff_ms = (backoff_ms * 2).min(2_000);
+                            retries += 1;
                         }
                     }
                     continue;

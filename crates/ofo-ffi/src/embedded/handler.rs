@@ -358,8 +358,14 @@ pub(crate) fn build_target_engine(
     if cfg!(target_os = "android") {
         sys_paths.disk_stat_path = data_dir.to_path_buf();
     }
-    let adapters = AdapterRegistry::new(ProcessExecutor::new(), allowlists, polkit)
+    let mut adapters = AdapterRegistry::new(ProcessExecutor::new(), allowlists, polkit)
         .with_system_paths(sys_paths);
+    if let Some(ring_hook) = crate::native::device_ring_hook() {
+        adapters = adapters.with_device_ring_hook(ring_hook);
+    }
+    if let Some(audio_media_hook) = crate::native::audio_media_hook() {
+        adapters = adapters.with_audio_media_hook(audio_media_hook);
+    }
     let mut policy = TargetPolicy::new();
     policy.set_grant(node_id, default_self_grant());
     if let Some(tdb) = node.target_db() {

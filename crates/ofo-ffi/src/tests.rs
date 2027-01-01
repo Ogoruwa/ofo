@@ -600,6 +600,9 @@ async fn settings_are_exposed_with_ranges_and_validated() {
     };
     let before = find(node.settings());
     assert_eq!((before.value, before.min, before.max), (4, 2, 8));
+    // Changing node settings requires fresh local unlock.
+    assert!(node.set_setting("max_sessions_per_controller", 3).is_err());
+    unlock_via_native_challenge(&node);
     assert!(
         node.set_setting("max_sessions_per_controller", 100)
             .is_err()

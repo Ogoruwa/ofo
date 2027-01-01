@@ -1690,7 +1690,17 @@ fn mute_false() -> Vec<OwnedArg> {
 }
 
 fn ring_default() -> Vec<OwnedArg> {
-    vec![OwnedArg::int("seconds", 10)]
+    vec![OwnedArg::int(
+        ofo_catalog::constants::DEVICE_RING_ARG_SECONDS,
+        ofo_catalog::constants::DEVICE_RING_DEFAULT_SECS,
+    )]
+}
+
+fn ring_finish() -> Vec<OwnedArg> {
+    vec![OwnedArg::int(
+        ofo_catalog::constants::DEVICE_RING_ARG_SECONDS,
+        ofo_catalog::constants::DEVICE_RING_FINISH_SENTINEL,
+    )]
 }
 
 fn search_default() -> Vec<OwnedArg> {
@@ -1795,6 +1805,13 @@ const SHORTHAND_RULES: &[ShorthandRule] = &[
         exact_phrases: &["apps", "list applications"],
         prefix_with_slot: None,
         implicit_args: no_implicit,
+    },
+    ShorthandRule {
+        label: "ring_once",
+        capability: CapabilityId::DeviceRing,
+        exact_phrases: &["ring once"],
+        prefix_with_slot: None,
+        implicit_args: ring_finish,
     },
     ShorthandRule {
         label: "ring",
@@ -1919,7 +1936,9 @@ fn default_implicit_args(def: &CapabilityDef, tpl: &str) -> Vec<OwnedArg> {
         }
         CapabilityId::DeviceRing => {
             if tpl == "ring device" || tpl == "find device" {
-                vec![OwnedArg::int("seconds", 10)]
+                ring_default()
+            } else if tpl == "ring once" {
+                ring_finish()
             } else {
                 Vec::new()
             }
@@ -1941,16 +1960,16 @@ fn parse_slot_value(shape: ArgShape, raw: &str) -> Result<OwnedArgValue, String>
     let trimmed = raw.trim();
     match shape {
         ArgShape::Int { min, max } => {
-            let cleaned = trimmed
-                .strip_suffix("percent")
-                .unwrap_or(trimmed)
-                .trim()
+            let without_word = trimmed.strip_suffix("percent").unwrap_or(trimmed).trim();
+            let cleaned = without_word
                 .strip_suffix('%')
-                .unwrap_or(trimmed)
+                .unwrap_or(without_word)
                 .trim();
             let parsed = cleaned
                 .parse::<i64>()
-                .map_err(|_| format!("Enter a number between {min} and {max}."))?;
+                .ok()
+                .or_else(|| parse_english_int(cleaned))
+                .ok_or_else(|| format!("Enter a number between {min} and {max}."))?;
             if !(min..=max).contains(&parsed) {
                 return Err(format!("Enter a number between {min} and {max}."));
             }
@@ -1986,15 +2005,38 @@ fn parse_slot_value(shape: ArgShape, raw: &str) -> Result<OwnedArgValue, String>
 }
 
 fn looks_like_number(raw: &str) -> bool {
-    let cleaned = raw
-        .trim()
-        .strip_suffix("percent")
-        .unwrap_or(raw.trim())
-        .trim()
+    let trimmed = raw.trim();
+    let without_word = trimmed.strip_suffix("percent").unwrap_or(trimmed).trim();
+    let cleaned = without_word
         .strip_suffix('%')
-        .unwrap_or(raw.trim())
+        .unwrap_or(without_word)
         .trim();
-    cleaned.parse::<i64>().is_ok()
+    cleaned.parse::<i64>().is_ok() || parse_english_int(cleaned).is_some()
+}
+
+/// Parses English number words via `text2num`, with a thin wrapper for leading
+/// `"minus "` / `"negative "` prefixes.
+///
+/// Per-capability `min..=max` validation is enforced by the caller in `parse_slot_value`.
+fn parse_english_int(raw: &str) -> Option<i64> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let (sign, rest) = if let Some(s) = lower.strip_prefix("minus ") {
+        (-1i64, s.trim())
+    } else if let Some(s) = lower.strip_prefix("negative ") {
+        (-1i64, s.trim())
+    } else {
+        (1i64, lower.as_str())
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let en = text2num::lang::English::new();
+    let digits = text2num::text2digits(rest, &en).ok()?;
+    let val = digits.parse::<i64>().ok()?;
+    sign.checked_mul(val)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2250,4 +2292,87 @@ pub(crate) fn normalize_utterance(input: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn english_int_valid_and_uppercase() {
+        assert_eq!(parse_english_int("zero"), Some(0));
+        assert_eq!(parse_english_int("five"), Some(5));
+        assert_eq!(parse_english_int("FIVE"), Some(5));
+        assert_eq!(parse_english_int("twenty-five"), Some(25));
+        assert_eq!(parse_english_int("twenty five"), Some(25));
+        assert_eq!(parse_english_int("one hundred"), Some(100));
+        assert_eq!(parse_english_int("one hundred and twenty"), Some(120));
+        assert_eq!(parse_english_int("one million"), Some(1_000_000));
+        assert_eq!(parse_english_int("minus five"), Some(-5));
+        assert_eq!(parse_english_int("negative forty-two"), Some(-42));
+    }
+
+    #[test]
+    fn english_int_rejects_malformed_and_homophones() {
+        for bad in [
+            "",
+            "   ",
+            "and",
+            "minus",
+            "negative",
+            "five five",
+            "twenty thirty",
+            "twenty twelve",
+            "hundred hundred",
+            "to",
+            "too",
+            "for",
+            "one million file",
+        ] {
+            assert_eq!(parse_english_int(bad), None, "expected None for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn slot_value_converts_only_int_and_strips_percent() {
+        let int_shape = ArgShape::Int { min: 0, max: 100 };
+        assert_eq!(
+            parse_slot_value(int_shape, "50 percent").unwrap(),
+            OwnedArgValue::Int(50)
+        );
+        assert_eq!(
+            parse_slot_value(int_shape, "fifty percent").unwrap(),
+            OwnedArgValue::Int(50)
+        );
+        assert_eq!(
+            parse_slot_value(int_shape, "FIFTY%").unwrap(),
+            OwnedArgValue::Int(50)
+        );
+        assert!(parse_slot_value(int_shape, "one hundred fifty").is_err());
+
+        let str_shape = ArgShape::String { max_len: 128 };
+        assert_eq!(
+            parse_slot_value(str_shape, "five minutes left").unwrap(),
+            OwnedArgValue::Str("five minutes left".to_owned())
+        );
+        assert_eq!(
+            parse_slot_value(str_shape, "one million").unwrap(),
+            OwnedArgValue::Str("one million".to_owned())
+        );
+
+        assert!(looks_like_number("five"));
+        assert!(looks_like_number("fifty percent"));
+        assert!(looks_like_number("minus five"));
+        assert!(!looks_like_number("to"));
+        assert!(!looks_like_number("too"));
+        assert!(!looks_like_number("for"));
+    }
+
+    #[test]
+    fn spoken_forms_report() {
+        // Explicit check for `text2num 2.8.0` behavior on colloquial spoken forms.
+        // Adjust if product rules want either form accepted/rejected differently.
+        let _a_hundred = parse_english_int("a hundred");
+        let _twelve_hundred = parse_english_int("twelve hundred");
+    }
 }

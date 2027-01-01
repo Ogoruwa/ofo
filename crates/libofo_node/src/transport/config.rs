@@ -4,13 +4,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Mutex;
 
 use ofo_proto::DEFAULT_TCP_PORT;
 use serde_json::{Value, json};
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
 
 use crate::error::NodeError;
@@ -123,6 +124,33 @@ pub struct BoundPortInfo {
     pub used_fallback: bool,
 }
 
+async fn bind_tcp_socket(bind_ip: IpAddr, port: u16) -> io::Result<TcpListener> {
+    let addr = SocketAddr::new(bind_ip, port);
+    if bind_ip.is_ipv6() && bind_ip.is_unspecified() {
+        let try_v6 = || -> io::Result<TcpListener> {
+            let sock = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+            // Accept both IPv6 and IPv4 connections on the same socket across Linux, Android,
+            // macOS, iOS, and Windows.
+            let _ = sock.set_only_v6(false);
+            #[cfg(unix)]
+            let _ = sock.set_reuse_address(true);
+            sock.set_nonblocking(true)?;
+            sock.bind(&addr.into())?;
+            sock.listen(1024)?;
+            TcpListener::from_std(sock.into())
+        };
+        match try_v6() {
+            Ok(listener) => return Ok(listener),
+            // Fall back to IPv4-only if the host kernel has IPv6 disabled.
+            Err(err) if err.kind() != io::ErrorKind::AddrInUse => {
+                return TcpListener::bind((IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    TcpListener::bind(addr).await
+}
+
 /// Binds a Target TCP listener enforcing strict role gating, predictable default port `15615`
 /// (or persisted config port), and automatic `40000..=60000` fallback on `EADDRINUSE`.
 ///
@@ -141,7 +169,7 @@ pub async fn bind_target_tcp_listener(
     }
 
     if preferred_port == Some(0) {
-        let listener = TcpListener::bind((bind_ip, 0)).await?;
+        let listener = bind_tcp_socket(bind_ip, 0).await?;
         let local_addr = listener.local_addr()?;
         return Ok((
             listener,
@@ -158,7 +186,7 @@ pub async fn bind_target_tcp_listener(
         .or_else(|| persisted.map(|c| c.port))
         .unwrap_or(DEFAULT_TCP_PORT);
 
-    match TcpListener::bind((bind_ip, primary_port)).await {
+    match bind_tcp_socket(bind_ip, primary_port).await {
         Ok(listener) => {
             let local_addr = listener.local_addr()?;
             Ok((
@@ -183,7 +211,7 @@ pub async fn bind_target_tcp_listener(
                 if candidate == primary_port {
                     continue;
                 }
-                match TcpListener::bind((bind_ip, candidate)).await {
+                match bind_tcp_socket(bind_ip, candidate).await {
                     Ok(listener) => {
                         let local_addr = listener.local_addr()?;
                         let cfg = PersistedTransportConfig {

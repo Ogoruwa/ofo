@@ -16,11 +16,13 @@ pub use config::{
 pub use discovery::{
     DEFAULT_HAPPY_EYEBALLS_HEAD_START_MS, DEFAULT_HAPPY_EYEBALLS_MAX_PROBES,
     DEFAULT_HAPPY_EYEBALLS_PROBE_TIMEOUT_MS, DEFAULT_HAPPY_EYEBALLS_TOTAL_BUDGET_MS,
-    DEFAULT_NEGATIVE_CACHE_MAX_ENTRIES, DEFAULT_NEGATIVE_CACHE_TTL_MS, DiscoveredEndpoint,
-    EphemeralMdnsIdentity, HappyEyeballsConfig, MAX_WARM_DISCOVERY_SERVICES, MdnsAdvertiser,
-    MdnsBrowser, NegativeEndpointCache, OFO_MDNS_SERVICE_TYPE, WarmDiscoveryCache,
-    build_txt_properties, connect_ik_happy_eyeballs, is_local_or_private_ip,
-    open_session_happy_eyeballs, resolve_advertisable_lan_addrs,
+    DEFAULT_NEGATIVE_CACHE_MAX_ENTRIES, DEFAULT_NEGATIVE_CACHE_TTL_MS, DISCOVERY_TAG_DOMAIN,
+    DISCOVERY_TAG_LEN, DISCOVERY_TAG_TXT_KEY, DiscoveredEndpoint, EphemeralMdnsIdentity,
+    HappyEyeballsConfig, MAX_WARM_DISCOVERY_SERVICES, MdnsAdvertiser, MdnsBrowser,
+    NegativeEndpointCache, OFO_MDNS_SERVICE_TYPE, WarmDiscoveryCache, build_txt_properties,
+    build_txt_properties_with_tag, canonicalize_ephemeral_label, connect_ik_happy_eyeballs,
+    connect_tcp_local, derive_discovery_tag, expand_link_local_scope_ids, is_local_or_private_ip,
+    open_session_happy_eyeballs, parse_discovery_tag_hex, resolve_advertisable_lan_addrs,
 };
 pub use error::{TransportError, classify_connect_io_error};
 pub use ik::{IkSession, connect_ik, upgrade_to_noise_framed};

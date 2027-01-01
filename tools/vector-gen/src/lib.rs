@@ -116,6 +116,30 @@ pub fn generate_vectors_json() -> String {
                "display": data_encoding::BASE32_NOPAD.encode(&id).to_lowercase()})
     };
     let derive = |ctx: &str, input: &[u8]| json!({"context": ctx, "input": h(input), "output": h(&blake3::derive_key(ctx, input))});
+    let disc_key: K = [0x88; 32];
+    let disc_tag = |raw_label: &str| {
+        let mut norm = raw_label.trim().to_ascii_lowercase();
+        if let Some(s) = norm.strip_suffix("._ofo._tcp.local.") {
+            norm = s.to_owned();
+        } else if let Some(s) = norm.strip_suffix("._ofo._tcp.local") {
+            norm = s.to_owned();
+        } else if let Some(s) = norm.strip_suffix(".local.") {
+            norm = s.to_owned();
+        } else if let Some(s) = norm.strip_suffix(".local") {
+            norm = s.to_owned();
+        }
+        norm = norm.trim_end_matches('.').trim().to_owned();
+        let mut hasher = blake3::Hasher::new_keyed(&disc_key);
+        hasher.update(b"ofo-disc-v1\0");
+        hasher.update(norm.as_bytes());
+        let out = hasher.finalize();
+        json!({
+            "discovery_key": h(&disc_key),
+            "raw_label": raw_label,
+            "canonical_label": norm,
+            "tag": h(&out.as_bytes()[..8]),
+        })
+    };
     let all = json!({
         "version": 1,
         "generator": "snow 0.10.3, blake3 1.8.9",
@@ -125,6 +149,11 @@ pub fn generate_vectors_json() -> String {
         "sas": [normal, padded],
         "node_id": [node(s_c), node(s_t)],
         "derive_key": [derive("ofo:v1:manifest", b"manifest-bytes"), derive("ofo:v1:audit", b"prev-and-entry-bytes")],
+        "discovery_tag": [
+            disc_tag("ofo-0123456789abcdef"),
+            disc_tag("OFO-0123456789ABCDEF"),
+            disc_tag("OFO-0123456789AbCdEf._ofo._tcp.local."),
+        ],
     });
     format!("{}\n", serde_json::to_string_pretty(&all).unwrap())
 }

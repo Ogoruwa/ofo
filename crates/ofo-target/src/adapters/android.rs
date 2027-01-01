@@ -20,8 +20,16 @@ use super::{AdapterFailure, AdapterRegistry, ExecutionContext};
 pub(crate) const fn is_implemented(cap_id: CapabilityId) -> bool {
     matches!(
         cap_id,
-        CapabilityId::DeviceBattery
+        CapabilityId::AudioMute
+            | CapabilityId::AudioVolumeSet
+            | CapabilityId::AudioVolumeStep
+            | CapabilityId::DeviceBattery
+            | CapabilityId::DeviceRing
             | CapabilityId::DeviceStatus
+            | CapabilityId::MediaNext
+            | CapabilityId::MediaPause
+            | CapabilityId::MediaPrevious
+            | CapabilityId::MediaResume
             | CapabilityId::NetCheck
             | CapabilityId::FilesSearch
             | CapabilityId::FilesDelete
@@ -37,7 +45,19 @@ pub(crate) async fn execute_platform_step(
     ctx: ExecutionContext<'_>,
 ) -> Result<pb::Result, AdapterFailure> {
     match def.cap_id {
+        CapabilityId::AudioMute
+        | CapabilityId::AudioVolumeSet
+        | CapabilityId::AudioVolumeStep
+        | CapabilityId::MediaNext
+        | CapabilityId::MediaPause
+        | CapabilityId::MediaPrevious
+        | CapabilityId::MediaResume => {
+            registry
+                .run_audio_media_via_hook(def.cap_id, args, &ctx)
+                .await
+        }
         CapabilityId::DeviceBattery => registry.run_device_battery(&ctx),
+        CapabilityId::DeviceRing => registry.run_device_ring_via_hook(args, &ctx).await,
         CapabilityId::DeviceStatus => Ok(registry.run_device_status(&ctx)),
         CapabilityId::NetCheck => registry.run_net_check(args, timeout, &ctx).await,
         CapabilityId::FilesSearch => registry.run_files_search(args, &ctx),

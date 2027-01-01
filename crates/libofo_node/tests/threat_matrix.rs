@@ -465,6 +465,7 @@ async fn end_to_end_threat_model_ceremony() {
         addr: imposter_addr,
         ephemeral_label: "ofo-imposter99".into(),
         pairing_open: false,
+        discovery_tag: None,
     });
     let negative_cache = NegativeEndpointCache::new(Arc::clone(&ctrl_clock) as _, 60_000);
 
@@ -489,7 +490,12 @@ async fn end_to_end_threat_model_ceremony() {
         .is_err()
     );
     assert!(
-        negative_cache.is_blocked(imposter_addr.ip(), imposter_addr.port(), "ofo-imposter99"),
+        negative_cache.is_blocked(
+            &tgt_id,
+            imposter_addr.ip(),
+            imposter_addr.port(),
+            "ofo-imposter99"
+        ),
         "unpaired imposter mDNS candidate must be negatively cached"
     );
 
@@ -512,6 +518,7 @@ async fn end_to_end_threat_model_ceremony() {
         addr: real_addr_2,
         ephemeral_label: "ofo-real02".into(),
         pairing_open: false,
+        discovery_tag: None,
     });
 
     let (mut sess1, _) = open_session_happy_eyeballs(

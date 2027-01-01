@@ -45,6 +45,8 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         OfoNodeForegroundService.initAndroidContext(this)
         OfoOziKeystoreEnvelope.initNative()
+        OfoDeviceRinger.initNative(this)
+        OfoAudioMedia.initNative(this)
 
         val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, FGS_CHANNEL)
         fgsChannel = channel

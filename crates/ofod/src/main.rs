@@ -4,7 +4,7 @@
 #[cfg(feature = "target")]
 use std::collections::HashSet;
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 #[cfg(feature = "voice-sherpa")]
 use std::path::Path;
 use std::path::PathBuf;
@@ -73,7 +73,7 @@ struct Args {
     dev_same_uid_auth: bool,
 
     /// IP address for Target LAN listener (`target` / `dual` modes only).
-    #[arg(long, default_value_t = IpAddr::V4(Ipv4Addr::UNSPECIFIED))]
+    #[arg(long, default_value_t = IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED))]
     bind_ip: IpAddr,
 
     /// Optional TCP port override for Target LAN listener (`target` / `dual` modes only; defaults to 15615 with fallback).
@@ -87,6 +87,9 @@ struct Args {
 
 #[cfg(feature = "bluer")]
 mod ble;
+#[cfg(feature = "cpal-ring")]
+mod ring;
+
 #[cfg(feature = "voice-sherpa")]
 mod voice;
 
@@ -1288,7 +1291,12 @@ fn build_local_target_engine(
     let node_id = *node.identity().node_id();
     let allowlists = Arc::new(AllowlistConfig::default());
     let polkit = Arc::new(DefaultPolkitChecker::default());
-    let adapters = AdapterRegistry::new(ProcessExecutor::new(), allowlists, polkit);
+    #[allow(unused_mut)]
+    let mut adapters = AdapterRegistry::new(ProcessExecutor::new(), allowlists, polkit);
+    #[cfg(feature = "cpal-ring")]
+    {
+        adapters = adapters.with_device_ring_hook(Arc::new(ring::CpalDeviceRinger::new()));
+    }
 
     let mut policy = TargetPolicy::new();
     policy.set_grant(node_id, default_self_grant());
@@ -1372,6 +1380,19 @@ impl DiscoveryObserver for OfodDiscoveryObserver {
                 format!("{}|{}|{state}", ep.addr, ep.ephemeral_label)
             })
             .collect()
+    }
+
+    fn on_discovery_key_rotated(&self, new_key: zeroize::Zeroizing<[u8; 32]>) {
+        let adv = self
+            .advertiser
+            .lock()
+            .expect("advertiser mutex poisoned")
+            .clone();
+        if let Some(adv) = adv
+            && let Err(err) = adv.rotate_identity(new_key)
+        {
+            eprintln!("ofo mdns: failed to rotate ephemeral label on revocation: {err}");
+        }
     }
 }
 
@@ -2057,9 +2078,10 @@ mod tests {
                 .with_command_handler(tgt_handler)
                 .build(),
         );
-        let listener = TargetTcpListener::bind(tgt_rt, IpAddr::V4(Ipv4Addr::LOCALHOST), Some(0))
-            .await
-            .unwrap();
+        let listener =
+            TargetTcpListener::bind(tgt_rt, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), Some(0))
+                .await
+                .unwrap();
         let tgt_addr = listener.local_addr();
         let (shut_tx, shut_rx) = watch::channel(false);
         let srv = tokio::spawn(listener.serve(shut_rx));
@@ -2069,6 +2091,7 @@ mod tests {
             addr: tgt_addr,
             ephemeral_label: "ofo-test01".into(),
             pairing_open: false,
+            discovery_tag: None,
         });
         let neg_cache = Arc::new(NegativeEndpointCache::default());
 

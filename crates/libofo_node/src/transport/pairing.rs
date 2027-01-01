@@ -5,6 +5,7 @@
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -66,7 +67,7 @@ impl std::fmt::Debug for QrPairingPayload {
 const QR_COMPACT_SCHEME: &str = "ofo";
 const QR_COMPACT_VERSION: &str = "1";
 const QR_COMPACT_PREFIX: &str = "ofo:1:";
-const QR_MAX_ADDRS: usize = 16;
+const QR_MAX_ADDRS: usize = 8;
 
 impl QrPairingPayload {
     /// Encodes the QR pairing payload as compact binary with `"ofo:<version>:<base64url>"`
@@ -250,6 +251,7 @@ enum WindowState {
 struct CoordinatorInner {
     next_window_id: u64,
     state: WindowState,
+    bound_addr: Option<SocketAddr>,
     lan_addrs: Vec<SocketAddr>,
     pending_admin_sas: Option<PendingAdminSas>,
 }
@@ -259,6 +261,7 @@ pub struct PairingCoordinator {
     node: Arc<OfoNode>,
     clock: Arc<dyn ClockSource>,
     sas_hook: Option<Arc<dyn SasApprovalHook>>,
+    rescanning: AtomicBool,
     inner: Mutex<CoordinatorInner>,
     open_tx: watch::Sender<bool>,
     last_outcome: Mutex<Option<PairingOutcome>>,
@@ -273,9 +276,11 @@ impl PairingCoordinator {
             node,
             clock: Arc::new(BoottimeClockSource),
             sas_hook: None,
+            rescanning: AtomicBool::new(false),
             inner: Mutex::new(CoordinatorInner {
                 next_window_id: 1,
                 state: WindowState::Closed,
+                bound_addr: None,
                 lan_addrs: Vec::new(),
                 pending_admin_sas: None,
             }),
@@ -294,9 +299,61 @@ impl PairingCoordinator {
         self
     }
 
+    /// Records the listener's bound `SocketAddr` and refreshes the advertised LAN address list.
+    pub fn set_bound_addr(&self, addr: SocketAddr) {
+        self.inner
+            .lock()
+            .expect("pairing mutex poisoned")
+            .bound_addr = Some(addr);
+        let _ = self.refresh_lan_addrs();
+    }
+
     /// Updates the bound LAN `IP:port` list advertised to the local owner when Pairing Mode opens.
     pub fn set_lan_addrs(&self, addrs: Vec<SocketAddr>) {
         self.inner.lock().expect("pairing mutex poisoned").lan_addrs = addrs;
+    }
+
+    /// Single-flight rescan of local non-loopback IPv4/IPv6 LAN addresses for `bound_addr`.
+    ///
+    /// Only one scan runs at a time; concurrent callers receive the current cached snapshot
+    /// without starting an overlapping interface enumeration.
+    pub fn refresh_lan_addrs(&self) -> Vec<SocketAddr> {
+        struct ResetFlag<'a>(&'a AtomicBool);
+        impl Drop for ResetFlag<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        if self
+            .rescanning
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return self
+                .inner
+                .lock()
+                .expect("pairing mutex poisoned")
+                .lan_addrs
+                .clone();
+        }
+        let _reset = ResetFlag(&self.rescanning);
+        let bound_addr = self
+            .inner
+            .lock()
+            .expect("pairing mutex poisoned")
+            .bound_addr;
+        let Some(bound) = bound_addr else {
+            return self
+                .inner
+                .lock()
+                .expect("pairing mutex poisoned")
+                .lan_addrs
+                .clone();
+        };
+        let addrs = crate::transport::discovery::resolve_advertisable_lan_addrs(bound);
+        let mut guard = self.inner.lock().expect("pairing mutex poisoned");
+        guard.lan_addrs = addrs.clone();
+        addrs
     }
 
     /// Returns `true` if Pairing Mode is currently armed and unexpired (used for mDNS `pair=0|1`).
@@ -407,11 +464,15 @@ impl PairingCoordinator {
             None
         };
 
+        // Rescan interfaces (single-flight) so hotspot/Wi-Fi changes after startup are picked up
+        // automatically whenever Pairing Mode opens.
+        let _ = self.refresh_lan_addrs();
+
         let mut guard = self.inner.lock().expect("pairing mutex poisoned");
         let lan_addrs = guard.lan_addrs.clone();
         if pattern == HandshakePattern::XxPsk3 && lan_addrs.is_empty() {
             return Err(NodeError::InvalidArgument(
-                "Cannot start QR pairing: no LAN IPv4 address found. Check that Wi-Fi or a local network is connected."
+                "Cannot start QR pairing: no LAN address found. Check that Wi-Fi or a local network is connected."
                     .into(),
             ));
         }
@@ -1025,15 +1086,18 @@ where
         )));
     }
     let io_budget = Duration::from_millis(HANDSHAKE_TIMEOUT_MS);
-    let mut stream = timeout(io_budget, TcpStream::connect(addr))
-        .await
-        .map_err(|_| {
-            TransportError::Io(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("TCP connect to {addr} timed out after {HANDSHAKE_TIMEOUT_MS} ms."),
-            ))
-        })?
-        .map_err(|e| classify_connect_io_error(addr, e))?;
+    let (_connected_addr, mut stream) = timeout(
+        io_budget,
+        crate::transport::discovery::connect_tcp_local(addr),
+    )
+    .await
+    .map_err(|_| {
+        TransportError::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("TCP connect to {addr} timed out after {HANDSHAKE_TIMEOUT_MS} ms."),
+        ))
+    })?
+    .map_err(|e| classify_connect_io_error(addr, e))?;
     let _ = stream.set_nodelay(true);
 
     let preamble = Preamble::new(HandshakePattern::Xx);
@@ -1307,10 +1371,15 @@ pub async fn pair_with_qr(
             "ofo pairing: attempt {}/{total} connecting to {cand}",
             idx + 1
         );
-        match timeout(connect_budget, TcpStream::connect(cand)).await {
-            Ok(Ok(s)) => {
-                eprintln!("ofo pairing: connected to {cand}");
-                connected = Some((cand, s));
+        match timeout(
+            connect_budget,
+            crate::transport::discovery::connect_tcp_local(cand),
+        )
+        .await
+        {
+            Ok(Ok((connected_addr, s))) => {
+                eprintln!("ofo pairing: connected to {connected_addr}");
+                connected = Some((connected_addr, s));
                 break;
             }
             Ok(Err(e)) => {

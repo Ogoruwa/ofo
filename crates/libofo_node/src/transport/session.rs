@@ -131,6 +131,7 @@ impl ControllerSession {
                 manifest_hash: Vec::new(),
                 controller: node.mode().has_controller(),
                 target: node.mode().has_target(),
+                discovery_key: Vec::new(),
             })),
         };
         ik.send_frame(&local_hello).await?;
@@ -143,7 +144,7 @@ impl ControllerSession {
 
         let token_state = extract_token_state(&reply_frame, clock.now_ms());
 
-        let peer_hello = match reply_frame.body {
+        let mut peer_hello = match reply_frame.body {
             Some(pb::frame::Body::Hello(h)) => h,
             Some(pb::frame::Body::Error(e))
                 if e.code == pb::ErrorCode::UnsupportedVersion as i32 =>
@@ -170,6 +171,14 @@ impl ControllerSession {
                 .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
                 .unwrap_or(0);
             let _ = cdb.touch_peer_last_seen(ik.peer_node_id(), now_ms);
+            // Strictly validate optional Target `discovery_key`: ignore malformed lengths
+            // rather than overwriting an existing good key. Copy into `Zeroizing` and wipe
+            // the transient `Vec<u8>` on `peer_hello`.
+            if let Ok(raw_key) = <[u8; 32]>::try_from(peer_hello.discovery_key.as_slice()) {
+                let key = zeroize::Zeroizing::new(raw_key);
+                let _ = cdb.set_peer_discovery_key(ik.peer_node_id(), &key);
+            }
+            zeroize::Zeroize::zeroize(&mut peer_hello.discovery_key);
         }
 
         let manifest_hash = if peer_hello.manifest_hash.is_empty() {

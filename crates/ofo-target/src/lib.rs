@@ -10,7 +10,8 @@ pub mod process;
 pub mod stores;
 
 pub use adapters::{
-    AdapterFailure, AdapterRegistry, ElevatedExecutor, ExecutionContext, SystemPaths,
+    AdapterFailure, AdapterRegistry, AudioMediaHook, DeviceRingHook, ElevatedExecutor,
+    ExecutionContext, SystemPaths,
 };
 pub use clock::{
     BoottimeClock, CONFIRMATION_TTL_MS, Clock, FILE_REF_TTL_MS, FRESHNESS_TOKEN_TTL_MS,

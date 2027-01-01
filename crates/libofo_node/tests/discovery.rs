@@ -12,8 +12,9 @@ use libofo_node::{
     MdnsBrowser, NegativeEndpointCache, NodeError, NodeMode, OFO_MDNS_SERVICE_TYPE, OfoNode,
     OfoNodeRuntime, PairedControllerRecord, PeerRecord, TargetTcpListener, TransportError,
     Visibility, WarmDiscoveryCache, admin_ops, boottime_now_ms, build_admin_frame,
-    build_txt_properties, connect_ik_happy_eyeballs, is_local_or_private_ip,
-    open_session_happy_eyeballs,
+    build_txt_properties, build_txt_properties_with_tag, canonicalize_ephemeral_label,
+    connect_ik_happy_eyeballs, derive_discovery_tag, is_local_or_private_ip,
+    open_session_happy_eyeballs, parse_discovery_tag_hex,
 };
 use ofo_proto::pb;
 use tempfile::TempDir;
@@ -239,6 +240,7 @@ async fn happy_eyeballs_preserves_waking_cached_ip_past_head_start() {
         addr: imposter_addr,
         ephemeral_label: "ofo-imposter01".into(),
         pairing_open: false,
+        discovery_tag: None,
     });
 
     let negative_cache = NegativeEndpointCache::default();
@@ -261,7 +263,12 @@ async fn happy_eyeballs_preserves_waking_cached_ip_past_head_start() {
 
     assert_eq!(session.remote_addr(), waking_addr);
     assert_eq!(session.peer_node_id(), real_node.identity().node_id());
-    assert!(negative_cache.is_blocked(imposter_addr.ip(), imposter_addr.port(), "ofo-imposter01"));
+    assert!(negative_cache.is_blocked(
+        real_node.identity().node_id(),
+        imposter_addr.ip(),
+        imposter_addr.port(),
+        "ofo-imposter01"
+    ));
 
     drop(session);
     let _ = shut_tx.send(true);
@@ -327,16 +334,19 @@ async fn happy_eyeballs_fails_over_to_warm_mdns_updates_endpoint_and_negatively_
         addr: imp1_addr,
         ephemeral_label: "ofo-imp0000000000001".into(),
         pairing_open: false,
+        discovery_tag: None,
     });
     warm_cache.upsert_candidate(DiscoveredEndpoint {
         addr: imp2_addr,
         ephemeral_label: "ofo-imp0000000000002".into(),
         pairing_open: false,
+        discovery_tag: None,
     });
     warm_cache.upsert_candidate(DiscoveredEndpoint {
         addr: real_addr,
         ephemeral_label: "ofo-real000000000001".into(),
         pairing_open: false,
+        discovery_tag: None,
     });
 
     let manual_clock = Arc::new(ManualClockSource::new(100_000));
@@ -385,17 +395,58 @@ async fn happy_eyeballs_fails_over_to_warm_mdns_updates_endpoint_and_negatively_
     // Both imposters are negatively cached at +30_000 ms, bypassed on ephemeral_label rotation,
     // and expire after +61_000 ms total.
     manual_clock.advance(30_000);
-    assert!(negative_cache.is_blocked(imp1_addr.ip(), imp1_addr.port(), "ofo-imp0000000000001"));
-    assert!(negative_cache.is_blocked(imp2_addr.ip(), imp2_addr.port(), "ofo-imp0000000000002"));
-    assert!(!negative_cache.is_blocked(real_addr.ip(), real_addr.port(), "ofo-real000000000001"));
+    let real_id = real_node.identity().node_id();
+    let other_id = [0xEEu8; 32];
+    assert!(negative_cache.is_blocked(
+        real_id,
+        imp1_addr.ip(),
+        imp1_addr.port(),
+        "ofo-imp0000000000001"
+    ));
+    assert!(negative_cache.is_blocked(
+        real_id,
+        imp2_addr.ip(),
+        imp2_addr.port(),
+        "ofo-imp0000000000002"
+    ));
+    assert!(!negative_cache.is_blocked(
+        real_id,
+        real_addr.ip(),
+        real_addr.port(),
+        "ofo-real000000000001"
+    ));
+
+    // Negative cache entries are scoped per peer_node_id so probing Peer Y while looking for Peer X
+    // never blocks Peer Y's own endpoint.
+    assert!(!negative_cache.is_blocked(
+        &other_id,
+        imp1_addr.ip(),
+        imp1_addr.port(),
+        "ofo-imp0000000000001"
+    ));
 
     // Ephemeral label rotation immediately bypasses the old negative entry.
-    assert!(!negative_cache.is_blocked(imp1_addr.ip(), imp1_addr.port(), "ofo-imp-rotated-999"));
+    assert!(!negative_cache.is_blocked(
+        real_id,
+        imp1_addr.ip(),
+        imp1_addr.port(),
+        "ofo-imp-rotated-999"
+    ));
 
     // Advancing past the 60 s sleep-counting TTL (+31_000 ms -> +61_000 ms total) expires both entries.
     manual_clock.advance(31_000);
-    assert!(!negative_cache.is_blocked(imp1_addr.ip(), imp1_addr.port(), "ofo-imp0000000000001"));
-    assert!(!negative_cache.is_blocked(imp2_addr.ip(), imp2_addr.port(), "ofo-imp0000000000002"));
+    assert!(!negative_cache.is_blocked(
+        real_id,
+        imp1_addr.ip(),
+        imp1_addr.port(),
+        "ofo-imp0000000000001"
+    ));
+    assert!(!negative_cache.is_blocked(
+        real_id,
+        imp2_addr.ip(),
+        imp2_addr.port(),
+        "ofo-imp0000000000002"
+    ));
     assert!(negative_cache.is_empty());
 
     drop(session);
@@ -412,16 +463,17 @@ fn negative_cache_enforces_bounded_capacity() {
         .with_max_entries(2);
 
     let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
-    cache.record_failure(ip, 15_001, "ofo-1");
+    let peer = [0x11u8; 32];
+    cache.record_failure(&peer, ip, 15_001, "ofo-1");
     clock.advance(10);
-    cache.record_failure(ip, 15_002, "ofo-2");
+    cache.record_failure(&peer, ip, 15_002, "ofo-2");
     clock.advance(10);
-    cache.record_failure(ip, 15_003, "ofo-3");
+    cache.record_failure(&peer, ip, 15_003, "ofo-3");
 
     assert_eq!(cache.len(), 2);
-    assert!(!cache.is_blocked(ip, 15_001, "ofo-1"));
-    assert!(cache.is_blocked(ip, 15_002, "ofo-2"));
-    assert!(cache.is_blocked(ip, 15_003, "ofo-3"));
+    assert!(!cache.is_blocked(&peer, ip, 15_001, "ofo-1"));
+    assert!(cache.is_blocked(&peer, ip, 15_002, "ofo-2"));
+    assert!(cache.is_blocked(&peer, ip, 15_003, "ofo-3"));
 
     // Public WAN addresses must never be accepted into WarmDiscoveryCache.
     let wan_ip = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
@@ -434,6 +486,7 @@ fn negative_cache_enforces_bounded_capacity() {
         addr: SocketAddr::new(wan_ip, 15_615),
         ephemeral_label: "ofo-wan000000000001".into(),
         pairing_open: false,
+        discovery_tag: None,
     });
     assert!(warm.candidates().is_empty());
 }
@@ -550,4 +603,265 @@ async fn admin_visibility_toggle_updates_advertiser_and_status() {
     drop(client);
     let _ = shut_tx.send(true);
     let _ = admin_task.await;
+}
+
+#[test]
+fn ipv6_local_and_mapped_validation_and_scope_expansion() {
+    use libofo_node::transport::{expand_link_local_scope_ids, is_local_or_private_ip};
+    use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
+
+    // Allowed local/LAN IPv6 & IPv4-mapped IPv4 addresses.
+    assert!(is_local_or_private_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    assert!(is_local_or_private_ip("fe80::1".parse::<IpAddr>().unwrap()));
+    assert!(is_local_or_private_ip(
+        "fd12:3456:789a::1".parse::<IpAddr>().unwrap()
+    ));
+    assert!(is_local_or_private_ip(
+        "::ffff:192.168.1.10".parse::<IpAddr>().unwrap()
+    ));
+    assert!(is_local_or_private_ip(
+        "::ffff:127.0.0.1".parse::<IpAddr>().unwrap()
+    ));
+
+    // Rejected public/WAN IPv6 & IPv4-mapped public IPv4 addresses.
+    assert!(!is_local_or_private_ip(
+        "2001:4860:4860::8888".parse::<IpAddr>().unwrap()
+    ));
+    assert!(!is_local_or_private_ip(
+        "::ffff:8.8.8.8".parse::<IpAddr>().unwrap()
+    ));
+    assert!(!is_local_or_private_ip(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
+
+    // Already-scoped link-local and non-link-local addresses are untouched.
+    let scoped = SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 15615, 0, 2));
+    assert_eq!(expand_link_local_scope_ids(scoped), vec![scoped]);
+    let ula = "fd12::1:15615".parse::<SocketAddr>().ok();
+    if let Some(addr) = ula {
+        assert_eq!(expand_link_local_scope_ids(addr), vec![addr]);
+    }
+    let v4 = "192.168.1.10:15615".parse::<SocketAddr>().unwrap();
+    assert_eq!(expand_link_local_scope_ids(v4), vec![v4]);
+}
+
+#[test]
+fn discovery_tag_canonicalization_and_lenient_hex_parsing() {
+    let key = [0x88u8; 32];
+    let t1 = derive_discovery_tag(&key, "ofo-0123456789abcdef");
+    let t2 = derive_discovery_tag(&key, "  OFO-0123456789ABCDEF  ");
+    let t3 = derive_discovery_tag(&key, "OFO-0123456789AbCdEf._ofo._tcp.local.");
+    let t4 = derive_discovery_tag(&key, "ofo-0123456789abcdef.local.");
+    assert_eq!(t1, t2);
+    assert_eq!(t1, t3);
+    assert_eq!(t1, t4);
+    assert_eq!(
+        canonicalize_ephemeral_label("  OFO-AbCd._ofo._tcp.local. "),
+        "ofo-abcd"
+    );
+
+    let hex_tag = HEXLOWER.encode(&t1);
+    assert_eq!(parse_discovery_tag_hex(&hex_tag), Some(t1));
+    assert_eq!(
+        parse_discovery_tag_hex(&hex_tag.to_ascii_uppercase()),
+        Some(t1)
+    );
+    assert_eq!(parse_discovery_tag_hex(""), None);
+    assert_eq!(parse_discovery_tag_hex("abcd"), None);
+    assert_eq!(parse_discovery_tag_hex("zzzzzzzzzzzzzzzz"), None);
+    assert_eq!(parse_discovery_tag_hex("0123456789abcdef0"), None);
+
+    let txt = build_txt_properties_with_tag(NodeMode::Target, false, Some(t1));
+    assert!(txt.iter().any(|(k, v)| *k == "dt" && v == &hex_tag));
+}
+
+#[test]
+fn mdns_advertiser_rotate_identity_respects_hidden_visibility() {
+    let dir = secure_temp_dir();
+    let node = OfoNode::open(dir.path(), NodeMode::Target).unwrap();
+    let adv = MdnsAdvertiser::new_without_daemon(&node, 45_124, Visibility::Hidden).unwrap();
+    assert!(!adv.is_advertising());
+
+    let new_key = zeroize::Zeroizing::new([0x99u8; 32]);
+    adv.rotate_identity(new_key).unwrap();
+    assert!(!adv.is_advertising());
+    assert_eq!(adv.visibility(), Visibility::Hidden);
+
+    adv.set_visibility(Visibility::Discoverable).unwrap();
+    let first_label = adv.advertised_instance().unwrap();
+    adv.rotate_identity(zeroize::Zeroizing::new([0xAAu8; 32]))
+        .unwrap();
+    let second_label = adv.advertised_instance().unwrap();
+    assert_ne!(first_label, second_label);
+}
+
+#[tokio::test]
+async fn happy_eyeballs_prefers_tag_match_skips_bystander_and_self_heals_after_revocation() {
+    let ctrl_a_dir = secure_temp_dir();
+    let ctrl_b_dir = secure_temp_dir();
+    let tgt_dir = secure_temp_dir();
+
+    let ctrl_a = Arc::new(OfoNode::open(ctrl_a_dir.path(), NodeMode::Controller).unwrap());
+    let ctrl_b = Arc::new(OfoNode::open(ctrl_b_dir.path(), NodeMode::Controller).unwrap());
+    let tgt = Arc::new(OfoNode::open(tgt_dir.path(), NodeMode::Target).unwrap());
+
+    let tgt_id = *tgt.identity().node_id();
+    let tgt_pub = *tgt.identity().public_key();
+    for ctrl in [&ctrl_a, &ctrl_b] {
+        tgt.target_db()
+            .unwrap()
+            .upsert_paired_controller(&PairedControllerRecord {
+                controller_node_id: *ctrl.identity().node_id(),
+                display_id: ctrl.identity().display_id().to_owned(),
+                name: String::new(),
+                static_pubkey: *ctrl.identity().public_key(),
+                paired_at_unix_ms: 1,
+                revoked: false,
+                version: String::new(),
+                platform: String::new(),
+            })
+            .unwrap();
+        ctrl.controller_db()
+            .unwrap()
+            .upsert_peer(&PeerRecord {
+                node_id: tgt_id,
+                display_id: tgt.identity().display_id().to_owned(),
+                name: String::new(),
+                static_pubkey: tgt_pub,
+                paired_at_unix_ms: 1,
+                revoked: false,
+                version: String::new(),
+                platform: String::new(),
+            })
+            .unwrap();
+    }
+
+    let (shut_tx, shut_rx) = watch::channel(false);
+    let tgt_rt = Arc::new(OfoNodeRuntime::builder(Arc::clone(&tgt)).build());
+    let listener = TargetTcpListener::bind(tgt_rt, IpAddr::V4(Ipv4Addr::LOCALHOST), Some(0))
+        .await
+        .unwrap();
+    let tgt_addr = listener.local_addr();
+    let tgt_task = tokio::spawn(listener.serve(shut_rx.clone()));
+
+    // Bystander counts accepted TCP connections to prove tag-matching skips it completely.
+    let bystander_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let bystander_listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let bystander_addr = bystander_listener.local_addr().unwrap();
+    let hits_clone = Arc::clone(&bystander_hits);
+    let mut shut_bystander = shut_rx.clone();
+    let bystander_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shut_bystander.changed() => break,
+                res = bystander_listener.accept() => {
+                    if let Ok((_stream, _)) = res {
+                        hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            }
+        }
+    });
+
+    let initial_key = tgt.target_db().unwrap().discovery_key().unwrap();
+    let initial_label = "ofo-target000000001";
+    let initial_tag = derive_discovery_tag(&initial_key, initial_label);
+
+    // Seed ctrl_b with a stale cached IP pointing to the bystander AND the current discovery_key.
+    let cdb_b = ctrl_b.controller_db().unwrap();
+    cdb_b
+        .record_authenticated_endpoint(&tgt_id, &bystander_addr.to_string(), 1)
+        .unwrap();
+    cdb_b.set_peer_discovery_key(&tgt_id, &initial_key).unwrap();
+
+    let warm = WarmDiscoveryCache::new();
+    warm.upsert_candidate(DiscoveredEndpoint {
+        addr: bystander_addr,
+        ephemeral_label: "ofo-bystander000001".into(),
+        pairing_open: false,
+        discovery_tag: Some([0xDEu8; 8]),
+    });
+    warm.upsert_candidate(DiscoveredEndpoint {
+        addr: tgt_addr,
+        ephemeral_label: initial_label.into(),
+        pairing_open: false,
+        discovery_tag: Some(initial_tag),
+    });
+    let neg = NegativeEndpointCache::default();
+    let cfg = HappyEyeballsConfig {
+        cached_head_start_ms: 150,
+        max_concurrent_probes: 4,
+        probe_timeout_ms: 400,
+        total_budget_ms: 1_500,
+    };
+
+    // 1. Tag match beats stale primary_cached (DHCP reuse) -> ZERO TCP hits on bystander.
+    let (sess, _) = open_session_happy_eyeballs(
+        &ctrl_b,
+        &tgt_id,
+        &warm,
+        &neg,
+        cfg,
+        None,
+        ControllerSessionConfig::default(),
+        Arc::new(ManualClockSource::new(10)),
+    )
+    .await
+    .unwrap();
+    assert!(sess.peer_hello().target);
+    assert_eq!(
+        cdb_b.list_endpoints(&tgt_id).unwrap()[0].addr,
+        tgt_addr.to_string()
+    );
+    assert_eq!(
+        bystander_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "bystander must not receive a TCP probe when a tag-matching candidate exists"
+    );
+    drop(sess);
+
+    // 2. Revoking ctrl_a rotates Target's discovery_key. Simulate rotated mDNS label + dt.
+    assert!(
+        tgt.target_db()
+            .unwrap()
+            .revoke_controller_by_display_id(ctrl_a.identity().display_id())
+            .unwrap()
+    );
+    let rotated_key = tgt.target_db().unwrap().discovery_key().unwrap();
+    assert_ne!(*initial_key, *rotated_key);
+    let rotated_label = "ofo-target000000002";
+    let rotated_tag = derive_discovery_tag(&rotated_key, rotated_label);
+
+    warm.clear();
+    warm.upsert_candidate(DiscoveredEndpoint {
+        addr: tgt_addr,
+        ephemeral_label: rotated_label.into(),
+        pairing_open: false,
+        discovery_tag: Some(rotated_tag),
+    });
+
+    // Clear ctrl_b's cached endpoint so ctrl_b must rely on fallback probing with its stale key.
+    let (sess2, _) = open_session_happy_eyeballs(
+        &ctrl_b,
+        &tgt_id,
+        &warm,
+        &neg,
+        cfg,
+        None,
+        ControllerSessionConfig::default(),
+        Arc::new(ManualClockSource::new(20)),
+    )
+    .await
+    .unwrap();
+    assert!(sess2.peer_hello().target);
+    // Hello delivered the rotated discovery_key, so ctrl_b self-healed.
+    assert_eq!(
+        *cdb_b.get_peer_discovery_key(&tgt_id).unwrap().unwrap(),
+        *rotated_key
+    );
+    drop(sess2);
+
+    let _ = shut_tx.send(true);
+    let _ = tgt_task.await;
+    let _ = bystander_task.await;
 }

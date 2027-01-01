@@ -234,13 +234,25 @@ class OfoNodeForegroundService : Service() {
                 // On Android 14+, `FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE` throws
                 // SecurityException unless runtime permissions like BLUETOOTH_SCAN /
                 // BLUETOOTH_ADVERTISE are already granted. Use `SPECIAL_USE` (declared with
-                // PROPERTY_SPECIAL_USE_FGS_SUBTYPE) so the user-initiated LAN listener starts
-                // reliably even without Bluetooth permissions.
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
+                // PROPERTY_SPECIAL_USE_FGS_SUBTYPE), and add `MICROPHONE` when RECORD_AUDIO is
+                // granted so background KWS can reopen the microphone after handling a command.
+                val hasMic = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+                    android.content.pm.PackageManager.PERMISSION_GRANTED
+                val fgsType = if (hasMic) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                } else {
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-                )
+                }
+                try {
+                    startForeground(NOTIFICATION_ID, notification, fgsType)
+                } catch (_: SecurityException) {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                    )
+                }
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 try {
                     startForeground(

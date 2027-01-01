@@ -111,6 +111,22 @@ pub trait ElevatedExecutor: Send + Sync {
     >;
 }
 
+/// Hook for `device.ring` on platforms whose alarm/audio APIs live outside Rust
+/// (Android `MediaPlayer` with `USAGE_ALARM`, iOS `AVAudioSession.playback`).
+pub trait DeviceRingHook: Send + Sync {
+    fn start_ring(&self, duration_secs: u32) -> Result<(), String>;
+    fn stop_ring(&self);
+}
+
+/// Hook for system audio volume/mute and global media transport controls on platforms whose
+/// audio APIs live outside Rust (Android `AudioManager`).
+pub trait AudioMediaHook: Send + Sync {
+    fn set_muted(&self, muted: bool) -> Result<(), String>;
+    fn set_volume_percent(&self, percent: u32) -> Result<(), String>;
+    fn step_volume_percent(&self, delta: i32) -> Result<(), String>;
+    fn media_action(&self, action: &str) -> Result<(), String>;
+}
+
 /// Registry of user-session Capability adapters for the current platform.
 pub struct AdapterRegistry {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -118,6 +134,8 @@ pub struct AdapterRegistry {
     pub(crate) allowlists: Arc<AllowlistConfig>,
     pub(crate) polkit: Arc<dyn PolkitPowerChecker>,
     pub(crate) elevated: Option<Arc<dyn ElevatedExecutor>>,
+    pub(crate) ring_hook: Option<Arc<dyn DeviceRingHook>>,
+    pub(crate) audio_media_hook: Option<Arc<dyn AudioMediaHook>>,
     pub(crate) paths: SystemPaths,
 }
 
@@ -132,6 +150,8 @@ impl AdapterRegistry {
             allowlists,
             polkit,
             elevated: None,
+            ring_hook: None,
+            audio_media_hook: None,
             paths: SystemPaths::default(),
         }
     }
@@ -146,12 +166,42 @@ impl AdapterRegistry {
         self
     }
 
+    /// Registers a platform-native `device.ring` hook (used on Android and iOS).
+    pub fn with_device_ring_hook(mut self, hook: Arc<dyn DeviceRingHook>) -> Self {
+        self.ring_hook = Some(hook);
+        self
+    }
+
+    /// Registers a platform-native audio volume/mute & media transport hook (used on Android).
+    pub fn with_audio_media_hook(mut self, hook: Arc<dyn AudioMediaHook>) -> Self {
+        self.audio_media_hook = Some(hook);
+        self
+    }
+
     pub fn allowlists(&self) -> &AllowlistConfig {
         &self.allowlists
     }
 
     pub fn is_prerequisite_ready(&self, def: &CapabilityDef) -> bool {
         if def.cap_id != CapabilityId::ControlKill && !platform::is_implemented(def.cap_id) {
+            return false;
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if def.cap_id == CapabilityId::DeviceRing && self.ring_hook.is_none() {
+            return false;
+        }
+        #[cfg(target_os = "android")]
+        if matches!(
+            def.cap_id,
+            CapabilityId::AudioMute
+                | CapabilityId::AudioVolumeSet
+                | CapabilityId::AudioVolumeStep
+                | CapabilityId::MediaNext
+                | CapabilityId::MediaPause
+                | CapabilityId::MediaPrevious
+                | CapabilityId::MediaResume
+        ) && self.audio_media_hook.is_none()
+        {
             return false;
         }
         match def.execution_plane {
@@ -161,6 +211,149 @@ impl AdapterRegistry {
                 self.elevated.as_ref().is_some_and(|e| e.is_available())
             }
         }
+    }
+
+    /// Shared `device.ring` runner backed by a platform-native [`DeviceRingHook`].
+    ///
+    /// Checks cancellation before starting, guarantees `stop_ring()` on timeout, cancel,
+    /// Tier 9 `control.kill`, or abrupt future drop, and runs hook calls off the Tokio worker.
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+    pub(crate) async fn run_device_ring_via_hook(
+        &self,
+        args: &[pb::Arg],
+        ctx: &ExecutionContext<'_>,
+    ) -> Result<pb::Result, AdapterFailure> {
+        let Some(hook) = self.ring_hook.clone() else {
+            return Err(AdapterFailure::new(
+                pb::ErrorCode::UnknownCapability,
+                "device.ring is not wired to a native audio hook on this platform.",
+            ));
+        };
+        let raw_seconds = get_int_arg(args, ofo_catalog::constants::DEVICE_RING_ARG_SECONDS)?;
+        let is_finish = raw_seconds == ofo_catalog::constants::DEVICE_RING_FINISH_SENTINEL;
+        let hook_seconds = if is_finish {
+            ofo_catalog::constants::DEVICE_RING_FINISH_SENTINEL as u32
+        } else {
+            raw_seconds.clamp(
+                ofo_catalog::constants::DEVICE_RING_MIN_SECS,
+                ofo_catalog::constants::DEVICE_RING_MAX_SECS,
+            ) as u32
+        };
+        let wait_secs = if is_finish {
+            ofo_catalog::constants::DEVICE_RING_MAX_SECS as u64
+        } else {
+            u64::from(hook_seconds)
+        };
+        if *ctx.cancel_rx.borrow() {
+            return Ok(status_result(ctx.request_id, pb::Status::Cancelled));
+        }
+
+        let start_hook = Arc::clone(&hook);
+        let start_res = tokio::task::spawn_blocking(move || start_hook.start_ring(hook_seconds))
+            .await
+            .map_err(|e| {
+                AdapterFailure::new(pb::ErrorCode::Denied, format!("ring task failed: {e}"))
+            })?;
+        start_res.map_err(|e| AdapterFailure::new(pb::ErrorCode::Denied, e))?;
+
+        struct StopOnDrop {
+            hook: Arc<dyn DeviceRingHook>,
+            stopped: bool,
+        }
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                if !self.stopped {
+                    self.stopped = true;
+                    let h = Arc::clone(&self.hook);
+                    // Spawn off the current executor thread if possible, otherwise stop inline.
+                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                        rt.spawn_blocking(move || h.stop_ring());
+                    } else {
+                        h.stop_ring();
+                    }
+                }
+            }
+        }
+        let mut guard = StopOnDrop {
+            hook: Arc::clone(&hook),
+            stopped: false,
+        };
+
+        let mut cancel_rx = ctx.cancel_rx.clone();
+        let status = tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => pb::Status::Ok,
+            changed = cancel_rx.changed() => {
+                if changed.is_ok() && *cancel_rx.borrow() {
+                    pb::Status::Cancelled
+                } else {
+                    pb::Status::Ok
+                }
+            }
+        };
+
+        guard.stopped = true;
+        let stop_hook = Arc::clone(&hook);
+        let _ = tokio::task::spawn_blocking(move || stop_hook.stop_ring()).await;
+        Ok(status_result(ctx.request_id, status))
+    }
+
+    /// Shared audio volume/mute and media transport runner backed by [`AudioMediaHook`].
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) async fn run_audio_media_via_hook(
+        &self,
+        cap_id: CapabilityId,
+        args: &[pb::Arg],
+        ctx: &ExecutionContext<'_>,
+    ) -> Result<pb::Result, AdapterFailure> {
+        let Some(hook) = self.audio_media_hook.clone() else {
+            return Err(AdapterFailure::new(
+                pb::ErrorCode::UnknownCapability,
+                "Audio and media controls are not wired on this platform.",
+            ));
+        };
+        let res = match cap_id {
+            CapabilityId::AudioMute => {
+                let muted = get_bool_arg(args, "muted")?;
+                tokio::task::spawn_blocking(move || hook.set_muted(muted)).await
+            }
+            CapabilityId::AudioVolumeSet => {
+                let percent = get_int_arg(args, "percent")?.clamp(0, 100) as u32;
+                tokio::task::spawn_blocking(move || hook.set_volume_percent(percent)).await
+            }
+            CapabilityId::AudioVolumeStep => {
+                let delta = get_int_arg(args, "delta")?.clamp(-100, 100) as i32;
+                if delta == 0 {
+                    return Ok(status_result(ctx.request_id, pb::Status::Ok));
+                }
+                tokio::task::spawn_blocking(move || hook.step_volume_percent(delta)).await
+            }
+            CapabilityId::MediaResume => {
+                tokio::task::spawn_blocking(move || hook.media_action("play")).await
+            }
+            CapabilityId::MediaPause => {
+                tokio::task::spawn_blocking(move || hook.media_action("pause")).await
+            }
+            CapabilityId::MediaNext => {
+                tokio::task::spawn_blocking(move || hook.media_action("next")).await
+            }
+            CapabilityId::MediaPrevious => {
+                tokio::task::spawn_blocking(move || hook.media_action("previous")).await
+            }
+            _ => {
+                return Err(AdapterFailure::new(
+                    pb::ErrorCode::UnknownCapability,
+                    "Unsupported audio/media capability.",
+                ));
+            }
+        };
+        let inner = res.map_err(|e| {
+            AdapterFailure::new(
+                pb::ErrorCode::Denied,
+                format!("audio/media task failed: {e}"),
+            )
+        })?;
+        inner.map_err(|e| AdapterFailure::new(pb::ErrorCode::Denied, e))?;
+        Ok(status_result(ctx.request_id, pb::Status::Ok))
     }
 
     pub fn choices_for(&self, cap_id: CapabilityId, arg_name: &str) -> Vec<pb::Choice> {

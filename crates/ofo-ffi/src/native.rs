@@ -321,6 +321,271 @@ impl crate::otp::SecretEnvelope for JniKeystoreEnvelope {
 ///
 /// Registers `OfoOziKeystoreEnvelope` (AES-256-GCM in `AndroidKeyStore`) as Rust's
 /// `SecretEnvelope` provider before `startNode` opens `SecretStore`.
+static DEVICE_RING_HOOK: std::sync::OnceLock<std::sync::Arc<dyn ofo_target::DeviceRingHook>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn device_ring_hook() -> Option<std::sync::Arc<dyn ofo_target::DeviceRingHook>> {
+    DEVICE_RING_HOOK.get().cloned()
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub(crate) fn register_device_ring_hook(
+    hook: std::sync::Arc<dyn ofo_target::DeviceRingHook>,
+) -> bool {
+    DEVICE_RING_HOOK.set(hook).is_ok()
+}
+
+static AUDIO_MEDIA_HOOK: std::sync::OnceLock<std::sync::Arc<dyn ofo_target::AudioMediaHook>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn audio_media_hook() -> Option<std::sync::Arc<dyn ofo_target::AudioMediaHook>> {
+    AUDIO_MEDIA_HOOK.get().cloned()
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn register_audio_media_hook(
+    hook: std::sync::Arc<dyn ofo_target::AudioMediaHook>,
+) -> bool {
+    AUDIO_MEDIA_HOOK.set(hook).is_ok()
+}
+
+#[cfg(target_os = "android")]
+struct JniAudioMediaController {
+    vm: jni::JavaVM,
+    target: jni::objects::Global<jni::objects::JObject<'static>>,
+}
+
+#[cfg(target_os = "android")]
+impl ofo_target::AudioMediaHook for JniAudioMediaController {
+    fn set_muted(&self, muted: bool) -> Result<(), String> {
+        let ok = self
+            .vm
+            .attach_current_thread(|env| -> jni::errors::Result<bool> {
+                let ret = env.call_method(
+                    &self.target,
+                    jni::jni_str!("setMuted"),
+                    jni::jni_sig!("(Z)Z"),
+                    &[jni::objects::JValue::Bool(muted)],
+                )?;
+                ret.z()
+            })
+            .map_err(|e| format!("Android audio.mute failed: {e}"))?;
+        if ok {
+            Ok(())
+        } else {
+            Err("Android could not change mute state.".to_owned())
+        }
+    }
+
+    fn set_volume_percent(&self, percent: u32) -> Result<(), String> {
+        let ok = self
+            .vm
+            .attach_current_thread(|env| -> jni::errors::Result<bool> {
+                let ret = env.call_method(
+                    &self.target,
+                    jni::jni_str!("setVolumePercent"),
+                    jni::jni_sig!("(I)Z"),
+                    &[jni::objects::JValue::Int(percent.clamp(0, 100) as i32)],
+                )?;
+                ret.z()
+            })
+            .map_err(|e| format!("Android audio.volume_set failed: {e}"))?;
+        if ok {
+            Ok(())
+        } else {
+            Err("Android could not set volume.".to_owned())
+        }
+    }
+
+    fn step_volume_percent(&self, delta: i32) -> Result<(), String> {
+        let ok = self
+            .vm
+            .attach_current_thread(|env| -> jni::errors::Result<bool> {
+                let ret = env.call_method(
+                    &self.target,
+                    jni::jni_str!("stepVolumePercent"),
+                    jni::jni_sig!("(I)Z"),
+                    &[jni::objects::JValue::Int(delta.clamp(-100, 100))],
+                )?;
+                ret.z()
+            })
+            .map_err(|e| format!("Android audio.volume_step failed: {e}"))?;
+        if ok {
+            Ok(())
+        } else {
+            Err("Android could not adjust volume.".to_owned())
+        }
+    }
+
+    fn media_action(&self, action: &str) -> Result<(), String> {
+        let ok = self
+            .vm
+            .attach_current_thread(|env| -> jni::errors::Result<bool> {
+                let j_action = env.new_string(action)?;
+                let ret = env.call_method(
+                    &self.target,
+                    jni::jni_str!("mediaAction"),
+                    jni::jni_sig!("(Ljava/lang/String;)Z"),
+                    &[jni::objects::JValue::Object(&j_action)],
+                )?;
+                ret.z()
+            })
+            .map_err(|e| format!("Android media.{action} failed: {e}"))?;
+        if ok {
+            Ok(())
+        } else {
+            Err(format!(
+                "Android could not dispatch media action `{action}`."
+            ))
+        }
+    }
+}
+
+/// Android JNI: `OfoAudioMedia.nativeRegisterAudioMedia(): Boolean`.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_ofo_ofo_1ozi_OfoAudioMedia_nativeRegisterAudioMedia<'local>(
+    mut env: jni::EnvUnowned<'local>,
+    thiz: jni::objects::JObject<'local>,
+) -> jni::sys::jboolean {
+    use jni::errors::ThrowRuntimeExAndDefault;
+
+    env.with_env(|env| -> jni::errors::Result<jni::sys::jboolean> {
+        if thiz.as_raw().is_null() {
+            return Ok(false);
+        }
+        let vm = env.get_java_vm()?;
+        let target = env.new_global_ref(thiz)?;
+        Ok(register_audio_media_hook(std::sync::Arc::new(
+            JniAudioMediaController { vm, target },
+        )))
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[cfg(target_os = "android")]
+struct JniDeviceRinger {
+    vm: jni::JavaVM,
+    target: jni::objects::Global<jni::objects::JObject<'static>>,
+}
+
+#[cfg(target_os = "android")]
+impl ofo_target::DeviceRingHook for JniDeviceRinger {
+    fn start_ring(&self, duration_secs: u32) -> Result<(), String> {
+        let arg_secs =
+            if i64::from(duration_secs) == ofo_catalog::constants::DEVICE_RING_FINISH_SENTINEL {
+                ofo_catalog::constants::DEVICE_RING_FINISH_SENTINEL as i32
+            } else {
+                duration_secs.clamp(
+                    ofo_catalog::constants::DEVICE_RING_MIN_SECS as u32,
+                    ofo_catalog::constants::DEVICE_RING_MAX_SECS as u32,
+                ) as i32
+            };
+        let ok = self
+            .vm
+            .attach_current_thread(|env| -> jni::errors::Result<bool> {
+                let ret = env.call_method(
+                    &self.target,
+                    jni::jni_str!("start"),
+                    jni::jni_sig!("(I)Z"),
+                    &[jni::objects::JValue::Int(arg_secs)],
+                )?;
+                ret.z()
+            })
+            .map_err(|e| format!("Android device.ring start failed: {e}"))?;
+        if ok {
+            Ok(())
+        } else {
+            Err("Android device.ring could not start alarm playback.".to_owned())
+        }
+    }
+
+    fn stop_ring(&self) {
+        let _ = self
+            .vm
+            .attach_current_thread(|env| -> jni::errors::Result<()> {
+                env.call_method(
+                    &self.target,
+                    jni::jni_str!("stop"),
+                    jni::jni_sig!("()V"),
+                    &[],
+                )?;
+                Ok(())
+            });
+    }
+}
+
+/// Android JNI: `OfoDeviceRinger.nativeRegisterRinger(): Boolean`.
+///
+/// Registers `OfoDeviceRinger` (`USAGE_ALARM` playback) as Rust's `DeviceRingHook` provider
+/// so incoming `device.ring` Actions work even while the Flutter UI is backgrounded.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_ofo_ofo_1ozi_OfoDeviceRinger_nativeRegisterRinger<'local>(
+    mut env: jni::EnvUnowned<'local>,
+    thiz: jni::objects::JObject<'local>,
+) -> jni::sys::jboolean {
+    use jni::errors::ThrowRuntimeExAndDefault;
+
+    env.with_env(|env| -> jni::errors::Result<jni::sys::jboolean> {
+        if thiz.as_raw().is_null() {
+            return Ok(false);
+        }
+        let vm = env.get_java_vm()?;
+        let target = env.new_global_ref(thiz)?;
+        Ok(register_device_ring_hook(std::sync::Arc::new(
+            JniDeviceRinger { vm, target },
+        )))
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[cfg(target_os = "ios")]
+struct CDeviceRinger {
+    start_fn: extern "C" fn(u32) -> u8,
+    stop_fn: extern "C" fn(),
+}
+
+#[cfg(target_os = "ios")]
+impl ofo_target::DeviceRingHook for CDeviceRinger {
+    fn start_ring(&self, duration_secs: u32) -> Result<(), String> {
+        // iOS uses synthesized WAV playback, so `"ring finish"` (`0`) uses the default duration.
+        let secs =
+            if i64::from(duration_secs) == ofo_catalog::constants::DEVICE_RING_FINISH_SENTINEL {
+                ofo_catalog::constants::DEVICE_RING_DEFAULT_SECS as u32
+            } else {
+                duration_secs.clamp(
+                    ofo_catalog::constants::DEVICE_RING_MIN_SECS as u32,
+                    ofo_catalog::constants::DEVICE_RING_MAX_SECS as u32,
+                )
+            };
+        if (self.start_fn)(secs) != 0 {
+            Ok(())
+        } else {
+            Err("iOS device.ring could not start alarm playback.".to_owned())
+        }
+    }
+
+    fn stop_ring(&self) {
+        (self.stop_fn)();
+    }
+}
+
+/// iOS C ABI: registers native `AVAudioSession.playback` ringer callbacks.
+#[cfg(target_os = "ios")]
+#[unsafe(no_mangle)]
+pub extern "C" fn ofo_register_device_ringer(
+    start_fn: Option<extern "C" fn(u32) -> u8>,
+    stop_fn: Option<extern "C" fn()>,
+) -> u8 {
+    let (Some(start_fn), Some(stop_fn)) = (start_fn, stop_fn) else {
+        return 0;
+    };
+    u8::from(register_device_ring_hook(std::sync::Arc::new(
+        CDeviceRinger { start_fn, stop_fn },
+    )))
+}
+
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_ofo_ofo_1ozi_OfoOziKeystoreEnvelope_nativeRegisterEnvelope<

@@ -25,6 +25,8 @@ rusqlite.workspace = true
 rustix.workspace = true
 serde_json.workspace = true
 snow.workspace = true
+socket2.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "sync", "time", "io-util", "macros"] }
 tokio-util.workspace = true

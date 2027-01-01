@@ -9,3 +9,4 @@ ofo-proto = { path = "../ofo-proto" }
 ofo-catalog = { path = "../ofo-catalog" }
 thiserror.workspace = true
 getrandom.workspace = true
+text2num = { version = "2.8.0", default-features = false, features = ["en", "std"] }

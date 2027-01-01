@@ -165,7 +165,7 @@ pub async fn connect_ik(
     }
     let budget = Duration::from_millis(HANDSHAKE_TIMEOUT_MS);
     let session = timeout(budget, async {
-        let mut stream = TcpStream::connect(addr)
+        let (_connected_addr, mut stream) = crate::transport::discovery::connect_tcp_local(addr)
             .await
             .map_err(|e| classify_connect_io_error(addr, e))?;
         let _ = stream.set_nodelay(true);
