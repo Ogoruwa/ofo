@@ -31,6 +31,23 @@ Schema: `schemas/proto/ofo/ofo.proto`. Vectors: `docs/vectors/ofo-vectors.json`.
 | `ofo:v1:sas` | h, s_C, s_T, r_C, r_T (32 each) | code = first 8 bytes as big-endian u64, mod 1,000,000, zero-padded to 6 |
 | `ofo:v1:manifest` | serialized `CapabilityList` bytes exactly as sent | 32 bytes |
 
+## Keyed Discovery Hint Tag (`dt` mDNS TXT)
+
+To let Controllers prefer their paired Target's `warm_cache` endpoint **before** opening TCP (avoiding bystander `Noise_IK` probes and `NoiseDecrypt` rate-limit strikes) without revealing permanent `node_id`s or paired Controller counts:
+
+- Each Target persists a random 32-byte `discovery_key` in `target.db` (`node_state.discovery_key`, wrapped in `Zeroizing<[u8; 32]>` in memory, never logged or exposed in FFI DTOs).
+- Over each authenticated `Noise_IK` session, the Target sends `discovery_key` in optional `Hello.discovery_key` (field `5`, exactly 32 bytes; Controllers ignore malformed lengths).
+- On Controller revocation, the Target rotates `discovery_key` in `target.db` **and** immediately rotates its active mDNS `ephemeral_label` and republishes the new `dt` TXT record.
+- Canonical label normalization trims whitespace, lowercases ASCII, and strips any trailing `._ofo._tcp.local.`, `._ofo._tcp.local`, `.local.`, `.local`, or `.`.
+- Tag derivation (no wall-clock / NTP dependency):
+
+  ```text
+  tag = Trunc_8(BLAKE3_keyed(discovery_key, "ofo-disc-v1\0" || canonical(ephemeral_label)))
+  ```
+
+- Advertised as mDNS TXT `dt=<16 lowercase hex chars>`. Missing or malformed `dt` parses leniently to `None`.
+- The tag is strictly a **discovery hint** (compared in constant time via `subtle::ConstantTimeEq`). Authentication still rests 100% on `Noise_IK`. If no cached or tag-matching candidate succeeds (e.g. stale `discovery_key` after another Controller was revoked), `connect_ik_happy_eyeballs` falls back to non-matching candidates so the Controller reconnects and receives the rotated key automatically.
+
 ## Tests each implementation must also pass (not byte vectors)
 
 `cargo test` (`ofo-vectors` and `ofo-proto`) covers the handshake and wire checks against `snow`. The remaining runtime invariants are covered by `libofo_node` and `ofo-target` integration tests.

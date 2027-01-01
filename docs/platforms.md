@@ -87,7 +87,6 @@ No Windows host is available in the current environment; **all Windows runtime b
 - **Live Keystore & reboot tests:** `OfoOziKeystoreEnvelope` JNI registration, locked-device/Keystore unavailable handling, and paired rollback smoke tests still need verification on a physical device.
 - **Never use NNAPI:** Deprecated Android NNAPI is explicitly excluded; future acceleration benchmarking will compare CPU vs. XNNPACK (logging the resolved execution provider so silent CPU fallbacks are caught).
 - **Audio interruption smoke test:** Incoming-call / competing-mic interruption recovery during KWS has not yet been verified on physical hardware.
-- **Hotspot-host routing (unverified across devices):** Some Android hotspot hosts have shown intermittent TCP timeouts or `EINVAL` on port `15615` (even when `ping` succeeds), while QR pairing has worked on a tested hotspot host. Behavior across Android versions and directions remains unverified; prefer a regular Wi-Fi router if connections fail.
 
 ---
 

@@ -123,6 +123,7 @@
 | [docs/quickstart.md](docs/quickstart.md) | Setting up and running compiled targets on each platform, pairing, and key notes |
 | [docs/building.md](docs/building.md) | Building from source, Cargo feature flags, OS keyring backends, and `xtask` commands |
 | [docs/platforms.md](docs/platforms.md) | Cross-platform runtime support matrix and unimplemented OS features |
+| [docs/roadmap.md](docs/roadmap.md) | Post-PoC features deferred for dedicated design and testing |
 | [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | Licenses and attribution for bundled models and native libraries |
 | [AGENTS.md](AGENTS.md) | Engineering, security, terminology, and copy rules for AI coding agents |
 
@@ -130,6 +131,7 @@
 
 ## Build Phases
 
-* **Phase 4:** Windows (`Job Objects`) and macOS Targets, Linux `ofo-elevate` with non-interruptible `pkg.install`, and OS-sandboxed Plugins.
-* **Phase 5:** Cross-platform OS-bonded BLE GATT transport with framing and window/ACK flow control ([third_party/ble.md](third_party/ble.md)).
-* **Phase 6:** Opt-in schema-constrained local LLM fallback and draft wizard; deferred Phase 3 voice/audio items (CoreML/XNNPACK execution provider benchmarking — never NNAPI, live speaker verification enrollment, `ng-voice` benchmark) and the thin local web client ([third_party/web.md](third_party/web.md)).
+* **Phase 4:** Windows (`Job Objects` & named-pipe IPC) and macOS Targets.
+* **Phase 5:** Voice benchmarking and speaker verification (CoreML/XNNPACK execution provider benchmarking — never NNAPI, live speaker verification enrollment, and `ng-voice` benchmark).
+
+Deferred post-PoC features (`ofo-elevate`, Owner Scripts, OS-sandboxed Plugins, BLE connection, mesh networking, opt-in local LLM fallback, and web support) live in [docs/roadmap.md](docs/roadmap.md).
